@@ -646,6 +646,7 @@ void qw_encode_gated_delta_layer(qwasar_session *s, qw_cmd c,
                              dv, rows * hv, cfg->rms_norm_eps, 1.0f);
 
     qw_encode_qlinear(c, &L->out_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->gdn_norm, 0), rows);
+    qw_cmd_mark(c, "delta: out norm, out_proj");
 }
 
 static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
@@ -658,6 +659,7 @@ static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
     qw_encode_qlinear_many(c, qw_ref_at(s->hn, 0), rows, 3,
         (const qw_qlinear *const[]){ &L->q_proj, &L->k_proj, &L->v_proj },
         (const qw_ref[]){ qw_ref_at(s->qg, 0), qw_ref_at(s->k, 0), qw_ref_at(s->v, 0) });
+    qw_cmd_mark(c, "attn: q, k, v projections");
 
     /* q_proj emits query and output gate interleaved per head. */
     qw_op_split_heads2(c, qw_ref_at(s->q, 0), qw_ref_at(s->gate, 0), qw_ref_at(s->qg, 0),
@@ -681,18 +683,21 @@ static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
                    qw_ref_at(s->vcache, kv_stride * fi * sizeof(uint16_t)),
                    qw_ref_at(s->k, 0), qw_ref_at(s->v, 0),
                    rows, cfg->num_key_value_heads, hd, s->max_ctx, s->n_past);
+    qw_cmd_mark(c, "attn: split, norms, rope, kv");
 
     qw_op_attn(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->q, 0),
                       qw_ref_at(s->kcache, kv_stride * fi * sizeof(uint16_t)),
                qw_ref_at(s->vcache, kv_stride * fi * sizeof(uint16_t)),
                rows, cfg->num_attention_heads, cfg->num_key_value_heads,
                hd, s->max_ctx, s->n_past, 1.0f / sqrtf((float)hd));
+    qw_cmd_mark(c, "attn: attention");
 
     /* The output gate is what makes this "gated attention". */
     qw_op_mul_sigmoid(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->gate, 0),
                       rows * sh->q_dim);
 
     qw_encode_qlinear(c, &L->o_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->attn_out, 0), rows);
+    qw_cmd_mark(c, "attn: gate, o_proj");
 }
 
 /* Encodes one chunk of `rows` tokens. */
@@ -895,6 +900,7 @@ static void qw_encode_forward(qwasar_session *s, qw_cmd c, int32_t rows, bool wa
         qw_op_rms_norm(c, qw_ref_at(s->hn, 0), qw_ref_at(s->h, 0),
                        qw_tensor_ref(L->input_layernorm),
                        cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
+        qw_cmd_mark(c, "norms, residual");
 
         if (L->is_linear_attn) qw_encode_gated_delta_layer(s, c, L, s->kind_index[i], rows);
         else                   qw_encode_attention_layer  (s, c, L, s->kind_index[i], rows);
@@ -905,12 +911,16 @@ static void qw_encode_forward(qwasar_session *s, qw_cmd c, int32_t rows, bool wa
         qw_op_rms_norm(c, qw_ref_at(s->hn, 0), qw_ref_at(s->h, 0),
                        qw_tensor_ref(L->post_attention_layernorm),
                        cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
+        qw_cmd_mark(c, "norms, residual");
         qw_encode_qlinear_many(c, qw_ref_at(s->hn, 0), rows, 2,
             (const qw_qlinear *const[]){ &L->gate_proj, &L->up_proj },
             (const qw_ref[]){ qw_ref_at(s->mlp_gate, 0), qw_ref_at(s->mlp_up, 0) });
+        qw_cmd_mark(c, "mlp: gate, up");
         qw_op_swiglu(c, qw_ref_at(s->mlp_act, 0), qw_ref_at(s->mlp_gate, 0),
                      qw_ref_at(s->mlp_up, 0), rows * cfg->intermediate_size);
+        qw_cmd_mark(c, "mlp: swiglu");
         qw_encode_qlinear(c, &L->down_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->mlp_act, 0), rows);
+        qw_cmd_mark(c, "mlp: down");
 
         qw_op_add_inplace(c, qw_ref_at(s->h, 0), qw_ref_at(s->hn2, 0),
                           rows * cfg->hidden_size);

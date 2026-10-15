@@ -2,18 +2,25 @@
  * depths, 16 layers to a command buffer as the 27B has, with the TFLOP/s it
  * sustains -- the number QW_FA_BQ/BK/SG were tuned on.
  *
- *   tools/bench/fabench */
+ *   tools/bench/fabench [depth ...]     (default 0 4096 16384 32768;
+ *                                         FABENCH_ROWS=n: rows a chunk, 256) */
 #include "qwasar_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
 static double now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + tv.tv_usec * 1e-6; }
-int main(void) {
+int main(int argc, char **argv) {
     char err[256];
     if (!qw_gpu_init(err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
-    const int qh = 24, kvh = 4, hd = 256, layers = 16, rows = 256;
-    int depths[] = { 0, 4096, 16384, 32768 };
-    for (int di = 0; di < 4; di++) {
+    const int qh = 24, kvh = 4, hd = 256, layers = 16;
+    const char *rv = getenv("FABENCH_ROWS");
+    const int rows = rv && atoi(rv) > 0 ? atoi(rv) : 256;
+    int depths[32] = { 0, 4096, 16384, 32768 }, nd = 4;
+    if (argc > 1) {
+        nd = 0;
+        for (int i = 1; i < argc && nd < 32; i++) depths[nd++] = atoi(argv[i]);
+    }
+    for (int di = 0; di < nd; di++) {
         int base = depths[di], ctx = base + rows + 8;
         size_t cn = (size_t)kvh * ctx * hd;
         qw_buf kc = qw_buf_alloc(cn * 2), vc = qw_buf_alloc(cn * 2);

@@ -6,8 +6,14 @@
  * The JSON carries every chunk's completion time (so one long prompt gives the
  * prefill rate at every depth) and every decode token's time.
  *
- *   tools/bench/qwbench <model-dir> <corpus> <N> <D>   (QWBENCH_CHUNK=n: chunk size) */
+ *   tools/bench/qwbench <model-dir> <corpus> <N> <D>   (QWBENCH_CHUNK=n: chunk size)
+ *
+ * With QWASAR_PROFILE=1 the prefill's GPU time by section goes to stderr,
+ * per token; QWBENCH_PROF_LAST=n counts only the chunks that finish the last
+ * n tokens, so a long prompt shows what a chunk costs at its depth.
+ * QWBENCH_CTX=n sizes the session's context past what N needs. */
 #include "qwasar.h"
+#include "qwasar_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,11 +22,12 @@
 
 static double now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + tv.tv_usec * 1e-6; }
 
-typedef struct { int32_t n; int32_t *done; double *t; } prog;
+typedef struct { int32_t n; int32_t *done; double *t; int32_t prof_from, prof_at; } prog;
 static void on_prog(void *ud, int32_t done, int32_t total) {
     (void)total;
     prog *p = ud;
     p->done[p->n] = done; p->t[p->n] = now(); p->n++;
+    if (p->prof_at < 0 && done >= p->prof_from) { qw_prof_reset(); p->prof_at = done; }
 }
 
 int main(int argc, char **argv) {
@@ -46,7 +53,10 @@ int main(int argc, char **argv) {
     const double t_load0 = now();
     /* QWBENCH_CHUNK: prefill tokens per forward pass, else the engine's default. */
     const char *cv = getenv("QWBENCH_CHUNK");
-    qwasar_options opts = { .model_path = model, .context_size = N + D + 64,
+    /* QWBENCH_CTX: the session's context, else just what the run needs. */
+    const char *xv = getenv("QWBENCH_CTX");
+    qwasar_options opts = { .model_path = model,
+                            .context_size = xv && atoi(xv) > N + D ? atoi(xv) : N + D + 64,
                             .prefill_chunk = cv ? atoi(cv) : 0 };
     qwasar_engine *e = qwasar_engine_load(&opts, err, sizeof err);
     if (!e) { printf("{\"n\": %d, \"error\": \"load: %s\"}\n", N, err); return 3; }
@@ -55,13 +65,22 @@ int main(int argc, char **argv) {
     const double load_s = now() - t_load0;
     const int32_t vocab = qwasar_vocab_size(e);
 
-    prog p = { 0, malloc(sizeof(int32_t) * (N / 16 + 8)), malloc(sizeof(double) * (N / 16 + 8)) };
+    const char *lv = getenv("QWBENCH_PROF_LAST");
+    const int32_t last = lv && atoi(lv) > 0 && atoi(lv) < N ? atoi(lv) : N;
+    prog p = { 0, malloc(sizeof(int32_t) * (N / 16 + 8)), malloc(sizeof(double) * (N / 16 + 8)),
+               N - last, N - last > 0 ? -1 : 0 };
+    if (p.prof_at == 0) qw_prof_reset();
     qwasar_session_set_progress(s, on_prog, &p);
     const double t_pf0 = now();
     const float *logits = qwasar_session_eval(s, ids, N, err, sizeof err);
     const double t_pf1 = now();
     if (!logits) { printf("{\"n\": %d, \"error\": \"prefill: %s\"}\n", N, err); return 4; }
     qwasar_session_set_progress(s, NULL, NULL);
+    if (qw_prof_enabled() && p.prof_at >= 0) {
+        fprintf(stderr, "prefill, tokens %d-%d -- ", p.prof_at, N);
+        qw_prof_report(stderr, N - p.prof_at);
+        qw_prof_reset();
+    }
 
     double *dt = malloc(sizeof(double) * D);
     const double t_dc0 = now();

@@ -1,68 +1,141 @@
 # Qwen3.8 27B prefill on the M5 Max
 
-A plan, from reading the code, the Flash-Next prefill commits (2706027,
-c638c1a, 0f25b85, f8f4887) and `docs/benchmarks.md`. Nothing here is newly
-measured; step 0 is the measurement that orders the rest.
+A plan for the 27B's prefill, which a 1M-token window (YaRN, 1ca0b10) makes
+long: a 334K-token prompt took 47 minutes. It started from reading the code,
+the Flash-Next prefill commits (2706027, c638c1a, 0f25b85, f8f4887) and
+`docs/benchmarks.md`; step 0 has since been measured, and the steps below are
+in the order it suggests.
 
-## Where the time goes (estimates)
+## Measured (step 0)
 
-- **Short prompts are matmul-bound.** ~54 GFLOP a token at 666 t/s (4K) is
-  ~36 TFLOP/s -- the `pipe` kernel's measured 35-40. The matrix units ran a
-  dense half matmul at 52.5 (`PLAN-flash-next.md`), so there is headroom.
-- **Attention grows with depth**: ~393K x depth FLOPs a token (16 layers x 24
-  heads x 256 x 4), level with the matmuls at ~130K and dominant toward 1M
-  (YaRN). The half tiled kernel runs ~31 TFLOP/s (`fabench`).
-- **Depth costs more than the FLOPs say.** A 62K-token server prefill ran
-  333 t/s where the FLOP model predicts ~525 -- one uncooled run, so a lead,
-  not a figure.
-- **GDN (48 layers)** runs its recurrence serially per timestep, but at ~0.3
-  GFLOP a token it should be small.
+M5 Max, 128 GB, 2026-10-14. Every run starts from a die at or below 45 C;
+`./qwasar-27b`, the corpus this repository's sources. Profiles are
+`QWASAR_PROFILE=1 tools/bench/qwbench`, which breaks the command buffer at
+every mark -- shares, not rates. `QWBENCH_PROF_LAST=2048` profiles only the
+chunks that finish the last 2,048 tokens, so the 32K and 128K columns are the
+cost of a chunk at that depth.
 
-## Steps
+**GPU time by section, ms a token:**
 
-**0. Measure.** Cooled die, A/B pairs (`tools/bench/sweep.py`, `tempmon`):
-- `QWASAR_PROFILE=1` breakdowns at 4K, 32K, 128K -- delta projections,
-  conv/norms/gates, recurrence, attention, MLP.
-- `fabench` at the 27B's shape to 256K, TFLOP/s by depth.
-- `QWBENCH_CHUNK` 256 / 512 / 1024. The 27B still defaults to 256 where
-  Flash-Next gained from 1024; if it pays, it is a one-line change.
+| Section | 4K (all) | 32K (last 2K) | 128K (last 2K) |
+|---|---|---|---|
+| mlp: gate, up | 0.603 (40%) | 0.747 (32%) | 1.042 (19%) |
+| mlp: down | 0.286 (19%) | 0.356 (15%) | 0.499 (9%) |
+| delta: in projections | 0.239 (16%) | 0.294 (13%) | 0.417 (7%) |
+| delta: out norm, out_proj | 0.083 (6%) | 0.105 (5%) | 0.147 (3%) |
+| attn: q, k, v / gate, o_proj | 0.098 (7%) | 0.123 (5%) | 0.173 (3%) |
+| **attn: attention** | 0.027 (2%) | **0.510 (22%)** | **3.037 (54%)** |
+| delta: recurrence | 0.096 (6.5%) | 0.119 (5%) | 0.161 (3%) |
+| norms, conv, gates, swiglu, rope | 0.059 (4%) | 0.069 (3%) | 0.107 (2%) |
+| **total** | **1.49** | **2.32** | **5.58** |
 
-**1. Fuse the prefill projections that share an input.**
-`qw_encode_qlinear_many` fuses only at `rows == 1`. In prefill a delta layer
-runs four separate matmuls -- `in_proj_qkv`, `z`, `a`, `b`, the last two 48
-wide and nearly idle on the GPU. One `pipe` dispatch over all four outputs
-stages x as half once and fills the machine. Likewise gate + up in one
-dispatch with SwiGLU in the epilogue, saving the 2 x 17408-wide intermediate's
-round trip.
+From a cool die, the matmuls run 34-40 TFLOP/s each (gate+up 38, down 40,
+delta in-projections 35, attention projections 34-37): 89% of a 4K token.
 
-**2. Push `pipe` toward the roof (36 -> ~45 TFLOP/s).**
-The likely limit is the 4-bit unpack: at BM = 64 each unpacked weight serves
-only 64 rows. Try BM = 128, or two M-tiles per simdgroup on one unpack, on the
-`QW_TMP_*` sweep in `qwasar_gpu.h`. Separately, microbench int8 tensor ops on
-the M5: if they run ~2x half, 8-bit activations become an option, gated on
-`tests/test_forward`'s drift against mlx-vlm.
+**Attention alone** (`tools/bench/fabench`, 16 layers, a 256-row chunk, cool):
 
-**3. Attention for long prefill** -- the 1M lever.
+| Depth | 4K | 16K | 32K | 64K | 128K | 256K |
+|---|---|---|---|---|---|---|
+| TFLOP/s | 31.2 | 31.2 | 31.3 | 30.3 | 29.5 | 28.1 |
+
+A 1,024-row chunk is slower (30.9 at 32K, 26.8 at 128K).
+
+**Chunk size** (`QWBENCH_CHUNK`, unprofiled, two alternating passes, t/s):
+
+| N | 256 | 512 | 1024 |
+|---|---|---|---|
+| 4K | 653 / 664 | 671 / 678 | 669 / 670 |
+| 32K | 486 / 485 | 493 / 491 | 475 / 476 |
+
+**Prefill by depth**, one unprofiled 128K run, every chunk timed: 598 t/s over
+the first 8K, 499 at 8-16K, 445 at 16-32K, 365 at 32-64K, 245 at 64-98K, 176
+at 123-131K; 279 overall.
+
+### What it says
+
+- **The depth gap is sustained power, not the engine.** Work that does not
+  depend on depth slows with it: gate+up 0.60 -> 1.04 ms a token from 4K to
+  128K. It is not the allocation -- a 4K prefill in a 135K-sized session
+  profiles the same as in a small one -- and not temperature as `tempmon`
+  sees it. Over the 128K run the die peaked at 77.6 C a few minutes in, then
+  *fell* to 62-64 C while the load went on, and a 4K profile started straight
+  after, at 63 C, ran gate+up at 0.88 ms. Back-to-back 4K runs warming the die
+  45 -> 75 C cost only 15% (0.62 -> 0.71). So a few minutes in, the SoC drops
+  to a sustained power level, and everything slows ~1.5-1.7x together.
+  Attention at 128K (3.0 ms in the profile against `fabench`'s cool 1.7) is
+  the same factor. Cooling to 45 C before a run measures the burst; any
+  prefill long enough to matter runs in the sustained regime.
+- **Attention is the long-context lever.** 2% of a token at 4K, 22% at 32K,
+  54% at 128K, and by the FLOP count ~90% at 1M. Its kernel holds ~31 TFLOP/s
+  to 32K and loses 10% by 256K. Bigger chunks do not help it.
+- **Below ~32K it is the matmuls**, uniformly at 34-40 TFLOP/s. No one
+  projection is an outlier, so fusing them (old step 1) buys little: the
+  delta layer's in-projections run 35 TFLOP/s against the MLP's 38, worth
+  ~0.02 ms a token, ~1%. The kernel is what to move.
+- **The recurrence is 6.5% at 4K**, not negligible: ~2 us a timestep a layer,
+  where the arithmetic is ~0.3 GFLOP a token. It is latency -- each timestep
+  reloads q, k, v, g and beta from device memory and waits on two dependent
+  `simd_sum`s -- so loading the next timestep's inputs before this one's math
+  should take a share of it cheaply.
+- **Chunk size is ~2%.** 512 beats 256 by 2-3% at 4K and 1% at 32K; 1024 is
+  worse at 32K. A small change, worth taking with its scratch measured.
+- **A 1M prefill**, from these numbers: attention at a sustained ~17 TFLOP/s
+  (29.5 / 1.75) over 393K x n^2 / 2 FLOPs is ~3.5 h, the rest ~20 min -- ~4 h.
+  The same model predicts ~28 min for the 334K server run, which took 47;
+  that run was a server's, 47 minutes sustained, at 256-token chunks, and the
+  1.7x between them is not yet explained. Check it with `qwbench` at 334K
+  before trusting either figure.
+
+## Steps, in the order the measurements give
+
+**1. Attention for long prefill** -- the 1M lever, 54% at 128K and rising.
 - `qw_attn_prefill_impl` is a threadgroup per query head (`tgid.y`), so each
   K/V block is read by all 6 heads of its group. `qw_attn_masked_tensor`
-  (f8f4887) already tiles per kv head with its query heads as rows.
+  (f8f4887) already tiles per kv head with its query heads as rows. Reading
+  K/V once instead of six times also spends less power, and power is what a
+  long prefill is short of, so this may gain more sustained than a cool
+  `fabench` shows.
 - The 32 KB of threadgroup memory is part of why the tile is 16 rows. Keeping
   the softmax on the cooperative tensor instead of a float scores array in
   threadgroup memory frees the room and drops barriers.
-- Target 31 -> 45+ TFLOP/s on `fabench`; check against `tests/test_attn`.
+- Target 31 -> 45+ TFLOP/s on `fabench`, and the loss past 64K back;
+  check against `tests/test_attn`.
 
-**4. Only if step 0 says so.**
-- A chunked (WY-form) delta-rule scan, if the recurrence is over ~5% --
-  `PLAN.md` planned one, the serial kernel shipped.
-- Residual add fused into RMS norm; half activations between ops.
+**2. Push `pipe` toward the roof (34-40 -> ~45 TFLOP/s)** -- 72-89% of a
+token below 32K. The likely limit is the 4-bit unpack: at BM = 64 each
+unpacked weight serves only 64 rows. Try BM = 128, or two M-tiles per
+simdgroup on one unpack, on the `QW_TMP_*` sweep in `qwasar_gpu.h`.
+Separately, microbench int8 tensor ops on the M5: if they run ~2x half, 8-bit
+activations become an option, gated on `tests/test_forward`'s drift against
+mlx-vlm.
+
+**3. Prefetch in the recurrence** -- 6.5% at 4K. In `qw_gated_delta`, load
+timestep t+1's q, k, v, g and beta into registers before t's update. If that
+does not take most of it, a chunked (WY-form) scan -- `PLAN.md` planned one,
+the serial kernel shipped -- turns the recurrence into tensor-op matmuls.
+
+**4. Chunk size 512.** ~2% at 4K, ~1% at 32K; measure the scratch it adds at
+the full window before changing the default.
+
+**5. Small, last.** Fusing the projections that share an input (the delta
+layer's four, gate + up with SwiGLU in the epilogue), residual add into RMS
+norm, half activations between ops: together ~5% of a 4K token at most.
+
+## Measuring from here
+
+- **A/B on the sustained regime too.** Burst numbers from a cool die are fine
+  for short prompts, but a long-context change must also be measured where a
+  long prefill runs: start each side after a few minutes of load, or compare
+  late chunks of a long run, side by side.
+- `qwbench` takes `QWBENCH_PROF_LAST` and `QWBENCH_CTX`; `fabench` takes its
+  depths and `FABENCH_ROWS`; the 27B's graph is marked by section.
 
 ## What it might buy
 
-- Short and medium prompts: ~1.2-1.3x from steps 1-2 (4K ~800 t/s).
-- Deep context: up to ~1.4x from step 3.
-- A full 1M prefill is, by FLOPs alone, ~1.9 h of attention and ~25 min of
-  matmuls; the depth gap says it is longer today. Step 3, and whatever step 0
-  explains, is what brings it down.
+- Short and medium prompts: ~1.15-1.25x from steps 2-4 (4K ~780 t/s).
+- 128K and beyond: up to ~1.4x from step 1, more if the power it saves shows.
+- A full 1M prefill: ~4 h today by the estimate above; step 1 is what brings
+  it down.
 
 Every step: greedy output unchanged on a long prompt, `make test` with the
 27B, the MTP head and Flash-Next's real weights.
