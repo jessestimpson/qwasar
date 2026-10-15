@@ -152,7 +152,18 @@ bool qw_op_tmm_q4(qw_cmd c, qw_tmm_kind kind, qw_ref y, qw_ref x,
  * Flash-Next's in_proj_qkv at 256-1024 rows): 64x128x32 with 8 simdgroups
  * runs 35-40 TFLOP/s.  64x64x64/4 26, 128x64x32/8 32-40, 64x128x64/8 32-35,
  * 128x128x32/16 30-34; 4 simdgroups at BN 128 fell to 12, and BM 128 with BN
- * 128 to 12-17 at 8.  The dequant form on the same machine: 13-14. */
+ * 128 to 12-17 at 8.  The dequant form on the same machine: 13-14.
+ *
+ * Then two steps in flight and double-buffered tiles, one barrier a step:
+ * gate_proj at 256 / 1024 rows 34.0 / 39.3 -> 36.7-37.2 / 41.8, down_proj
+ * 37.4 -> 42.2, Flash-Next's in_proj_qkv 35.3 -> 37.3.  With the loads and
+ * unpacking compiled out the op ran 55-57 -- each alone cost 8-14%, both
+ * 40%, so it was their latency, not their bandwidth or the arithmetic: a
+ * half2 dequant (two nibbles a half2 fma) was level, and x read by the op
+ * from device memory as half slower (31.8 for down_proj).  Re-swept with
+ * the new loop, 64x128x32/8 stays best: 128x64/8 33-35, 128x128/16 31-36,
+ * 64x64/4 26-32, 32x128/4 19-22; issuing the next loads before the barrier
+ * rather than after cost 2-4%. */
 #ifndef QW_TMM_BM
 #define QW_TMM_BM 64
 #define QW_TMM_BN 64

@@ -29,9 +29,10 @@
  *
  *   pipe     The dequant form rebuilt for the M5's matrix units, where the
  *            multiply stopped hiding anything: x is staged as half beside the
- *            weights, and the next K step's words, scales and x are loaded
- *            into registers before this step's matmul runs and unpacked after
- *            it, so the loads overlap the op.  Its own tiling, QW_TMP_*.
+ *            weights, and the next two K steps' words, scales and x are in
+ *            registers or in flight while this step's matmul runs, into
+ *            double-buffered tiles, so the loads overlap the op.  Its own
+ *            tiling, QW_TMP_*.
  *
  *   int4     Hands the packed nibbles to matmul2d as uint4b_format, read
  *            straight from the mmap'd weights with no staging at all.  The op
@@ -158,64 +159,62 @@ kernel void qw_tmm_q4_pipe(
     constexpr uint NX = QW_TMP_BM * QW_TMP_BK / 4 / T;   /* float4s of x a thread loads per step */
     static_assert(NW * T * 8 == QW_TMP_BN * QW_TMP_BK, "the weight tile must split evenly");
     static_assert(NX * T * 4 == QW_TMP_BM * QW_TMP_BK, "the x tile must split evenly");
-    threadgroup half Ws[QW_TMP_BN * QW_TMP_BK];   /* [BN][BK], K contiguous */
-    threadgroup half Xs[QW_TMP_BM * QW_TMP_BK];   /* [BM][BK] */
+    constexpr uint WT = QW_TMP_BN * QW_TMP_BK, XT = QW_TMP_BM * QW_TMP_BK;
+    threadgroup half Ws[2 * WT];   /* two of [BN][BK], K contiguous */
+    threadgroup half Xs[2 * XT];   /* two of [BM][BK] */
 
     const uint row0 = tgid.y * QW_TMP_BM, col0 = tgid.x * QW_TMP_BN;
     const uint words = a.k / 8, groups = a.k / G;
 
     qw_tmm_dev_f32 Y(y, dextents<int32_t, 2>(a.n, a.rows));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>
-        Wt(Ws, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BN));
+        Wt0(Ws, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BN)), Wt1(Ws + WT, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BN));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>
-        Xt(Xs, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BM));
+        Xt0(Xs, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BM)), Xt1(Xs + XT, dextents<int32_t, 2>(QW_TMP_BK, QW_TMP_BM));
     constexpr auto desc = matmul2d_descriptor(QW_TMP_BM, QW_TMP_BN, QW_TMP_BK,
                                               false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<QW_TMP_SG>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(Xt), decltype(Wt), float>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(Xt0), decltype(Wt0), float>();
 #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    /* One K step in flight in registers.  Consecutive threads take
+    /* A K step's words, scales and x in registers.  Consecutive threads take
      * consecutive words of a weight row and consecutive float4s of an x row,
-     * so both reads coalesce; a word never spans two groups (8 divides G). */
-    uint   rw[NW];
-    ushort rs[NW], rb[NW];
-    float4 rx[NX];
-    auto load = [&](uint k0) {
+     * so both reads coalesce; a word never spans two groups (8 divides G).
+     * Steps past K load zeros. */
+    struct regs { uint w[NW]; ushort s[NW], b[NW]; float4 x[NX]; };
+    auto load = [&](thread regs &r, uint k0) {
 #pragma unroll
         for (uint i = 0; i < NW; ++i) {
             const uint idx = tid + i * T;
             const uint gn = col0 + idx / (QW_TMP_BK / 8), kw = k0 / 8 + idx % (QW_TMP_BK / 8);
-            const bool in = gn < a.n;
-            rw[i] = in ? w[(ulong)gn * words + kw] : 0u;
-            rs[i] = in ? scales[(ulong)gn * groups + kw * 8 / G] : ushort(0);
-            rb[i] = in ? biases[(ulong)gn * groups + kw * 8 / G] : ushort(0);
+            const bool in = gn < a.n && k0 < a.k;
+            r.w[i] = in ? w[(ulong)gn * words + kw] : 0u;
+            r.s[i] = in ? scales[(ulong)gn * groups + kw * 8 / G] : ushort(0);
+            r.b[i] = in ? biases[(ulong)gn * groups + kw * 8 / G] : ushort(0);
         }
 #pragma unroll
         for (uint i = 0; i < NX; ++i) {
             const uint idx = tid + i * T;
             const uint gm = row0 + idx / (QW_TMP_BK / 4), kq = idx % (QW_TMP_BK / 4);
-            rx[i] = gm < a.rows ? *(device const float4 *)(x + (ulong)gm * a.k + k0 + kq * 4)
-                                : float4(0.0f);
+            r.x[i] = gm < a.rows && k0 < a.k ? *(device const float4 *)(x + (ulong)gm * a.k + k0 + kq * 4)
+                                             : float4(0.0f);
         }
     };
-
-    load(0);
-    for (uint k0 = 0; k0 < a.k; k0 += QW_TMP_BK) {
+    auto stage = [&](thread const regs &r, threadgroup half *ws, threadgroup half *xs) {
 #pragma unroll
         for (uint i = 0; i < NW; ++i) {
             const uint idx = tid + i * T;
-            const float s = qw_tmm_bf16(rs[i]), b = qw_tmm_bf16(rb[i]);
+            const float s = qw_tmm_bf16(r.s[i]), b = qw_tmm_bf16(r.b[i]);
             half4 lo, hi;
 #pragma unroll
             for (uint j = 0; j < 4; ++j) {
-                lo[j] = half(fma(s, float((rw[i] >> (4 * j)) & 0xF), b));
-                hi[j] = half(fma(s, float((rw[i] >> (4 * j + 16)) & 0xF), b));
+                lo[j] = half(fma(s, float((r.w[i] >> (4 * j)) & 0xF), b));
+                hi[j] = half(fma(s, float((r.w[i] >> (4 * j + 16)) & 0xF), b));
             }
-            threadgroup half4 *dst = (threadgroup half4 *)(Ws + (idx / (QW_TMP_BK / 8)) * QW_TMP_BK
+            threadgroup half4 *dst = (threadgroup half4 *)(ws + (idx / (QW_TMP_BK / 8)) * QW_TMP_BK
                                                               + (idx % (QW_TMP_BK / 8)) * 8);
             dst[0] = lo;
             dst[1] = hi;
@@ -223,14 +222,29 @@ kernel void qw_tmm_q4_pipe(
 #pragma unroll
         for (uint i = 0; i < NX; ++i) {
             const uint idx = tid + i * T;
-            *(threadgroup half4 *)(Xs + (idx / (QW_TMP_BK / 4)) * QW_TMP_BK + (idx % (QW_TMP_BK / 4)) * 4)
-                = half4(rx[i]);
+            *(threadgroup half4 *)(xs + (idx / (QW_TMP_BK / 4)) * QW_TMP_BK + (idx % (QW_TMP_BK / 4)) * 4)
+                = half4(r.x[i]);
         }
+    };
+
+    /* Two steps in flight: while step k's tile is multiplied, k+1's is in
+     * registers and k+2's loads are issued -- one op's time was not enough
+     * to cover them.  And two tiles: a buffer is rewritten one step after
+     * the op that read it, and every thread passed that op before the
+     * barrier between, so one barrier a step, not two. */
+    regs A, B;
+    load(A, 0);
+    load(B, QW_TMP_BK);
+    for (uint k0 = 0; k0 < a.k; k0 += 2 * QW_TMP_BK) {
+        stage(A, Ws, Xs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + QW_TMP_BK < a.k) load(k0 + QW_TMP_BK);
-        op.run(Xt, Wt, acc);
-        /* Ws and Xs are rewritten next step. */
+        load(A, k0 + 2 * QW_TMP_BK);
+        op.run(Xt0, Wt0, acc);
+        if (k0 + QW_TMP_BK >= a.k) break;
+        stage(B, Ws + WT, Xs + XT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        load(B, k0 + 3 * QW_TMP_BK);
+        op.run(Xt1, Wt1, acc);
     }
 
     auto ys = Y.slice(col0, row0);

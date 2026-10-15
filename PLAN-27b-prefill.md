@@ -119,14 +119,44 @@ sees inside the kernel (Metal System Trace's counters) rather than more
 blind variants.
 
 **2. Push `pipe` toward the roof (34-40 -> ~45 TFLOP/s)** -- 72-89% of a
-token below 32K. The likely limit is the 4-bit unpack: at BM = 64 each
-unpacked weight serves only 64 rows. Try BM = 128, or two M-tiles per
-simdgroup on one unpack, on the `QW_TMP_*` sweep in `qwasar_gpu.h`.
-Separately, microbench int8 tensor ops on the M5: if they run ~2x half, 8-bit
-activations become an option, gated on `tests/test_forward`'s drift against
-mlx-vlm.
+token below 32K. *Done (2026-10-15), and it found the ceiling that matters.*
+`tests/test_tmm --bench`, cool:
+- **The limit was load latency, not the unpack.** Compiled out after the
+  first step, the loads and unpacking cost 40% (gate_proj at 1024 rows 39 ->
+  56, down_proj 37 -> 55, ~60 with the barriers gone too); x's loads alone
+  8-12%, the weights' alone 12-14%. A half2 dequant, two nibbles a half2 fma,
+  was level (+3% at 1024 rows, -4% at 256); x read by the op from device
+  memory as half was slower (down_proj 37 -> 32).
+- **Two steps in flight, double-buffered tiles, one barrier a step:**
+  gate_proj 34.0 / 39.3 -> 36.7-37.2 / 41.8 at 256 / 1024 rows, down_proj
+  37.4 -> 42.2, Flash-Next in_proj_qkv 35.3 -> 37.3. The tile re-swept with
+  it: 64x128x32/8 still best. Issuing the loads before the barrier: -2-4%.
+- **End to end it pays only in a burst.** Profiled (each section alone),
+  gate+up 0.608 -> 0.564 ms a token and the whole token 1.50 -> 1.44. A 1K
+  prefill, three pairs: 680 -> 710 t/s (+4.4%). But a 4K prefill is level
+  (655 / 658 against 624 / 661) and a 128K one too (346.5 / 346.8): its
+  chunks run 4-5% ahead for ~3 s, then drop to the same ~600 the old kernel
+  reaches a few chunks later. Flash-Next at 2K +2-3%.
 
-**3. Prefetch in the recurrence** -- 6.5% at 4K. In `qw_gated_delta`, load
+**What that says about the rest.** A few seconds in, prefill runs at the
+SoC's power limit, not the kernels' speed: work done faster draws more
+power, meets the limit sooner, and then runs at the same capped rate. Hiding
+latency buys a burst -- which is most of an agent's turns, prefilling only
+what is new -- and nothing on a long prompt. What a long prompt needs is
+less energy a token: fewer bytes moved and less work. The softmax change paid
+at depth because it removed work (a read of S, most rescales). So for long
+prefill, reorder what is left by joules, not cycles:
+- activations in half between ops, not float: every matmul reads x as fp32
+  and converts it, and every norm, residual and gate reads and writes it;
+- fusing what shares an input or an output (the delta layer's four
+  projections, gate + up with SwiGLU, residual into norm), now worth more
+  than the ~1% their time suggested, since each round trip is energy;
+- whether int8 or fp8 tensor ops (the MPP header lists both) do a FLOP for
+  less energy than half -- a microbench at sustained power, not cool.
+Measure each at sustained power -- the late chunks of a long prefill, or
+after a few minutes of load -- since a cool A/B shows only the burst.
+
+**3. Prefetch in the recurrence** -- 6.5% at 4K; latency hiding, so after step 2 expect it to pay in a burst only, and the chunked form below, which turns the work into tensor-op matmuls, to be the one that saves energy. In `qw_gated_delta`, load
 timestep t+1's q, k, v, g and beta into registers before t's update. If that
 does not take most of it, a chunked (WY-form) scan -- `PLAN.md` planned one,
 the serial kernel shipped -- turns the recurrence into tensor-op matmuls.
