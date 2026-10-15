@@ -3,7 +3,8 @@
  * sustains -- the number QW_FA_BQ/BK/SG were tuned on.
  *
  *   tools/bench/fabench [depth ...]     (default 0 4096 16384 32768;
- *                                         FABENCH_ROWS=n: rows a chunk, 256) */
+ *                                         FABENCH_ROWS=n: rows a chunk, 256;
+ *                                         FABENCH_KVH=n: kv heads, 4) */
 #include "qwasar_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,8 @@ static double now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.
 int main(int argc, char **argv) {
     char err[256];
     if (!qw_gpu_init(err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
-    const int qh = 24, kvh = 4, hd = 256, layers = 16;
+    const char *kv = getenv("FABENCH_KVH");
+    const int qh = 24, kvh = kv && atoi(kv) > 0 ? atoi(kv) : 4, hd = 256, layers = 16;
     const char *rv = getenv("FABENCH_ROWS");
     const int rows = rv && atoi(rv) > 0 ? atoi(rv) : 256;
     int depths[32] = { 0, 4096, 16384, 32768 }, nd = 4;

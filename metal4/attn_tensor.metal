@@ -33,6 +33,7 @@
 #define QW_FA_SG 4
 #endif
 #define QW_FA_D  256
+#define QW_FA_SLACK 8.0f
 
 struct qw_fa_args {
     uint  rows;       /* query tokens in this step */
@@ -68,6 +69,7 @@ kernel void qw_attn_prefill_impl(
     threadgroup half  Qs[H ? BQ * QW_FA_D : 1];  /* half: Q, scaled */
     threadgroup half  Ph[H ? BQ * QW_FA_BK : 1]; /* half: the weights */
     threadgroup float m_run[BQ], l_run[BQ], alpha[BQ];
+    threadgroup bool  rescale;
 
     const uint qh = tgid.y, kvh = qh / a.gqa;
     const uint r0 = tgid.x * BQ;
@@ -124,6 +126,8 @@ kernel void qw_attn_prefill_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint k0 = 0; k0 < k_end; k0 += QW_FA_BK) {
+        /* Readers of the last block's flag passed its closing barrier. */
+        if (tid == 0) rescale = false;
         auto kb = K.slice(0, k0);
         if constexpr (H) qk.run(Qh, kb, St);
         else             qk.run(q0, kb, St);
@@ -140,31 +144,52 @@ kernel void qw_attn_prefill_impl(
             /* Not -INFINITY: fast-math may assume there are none. */
             const int live = valid ? min((int)QW_FA_BK, (int)(a.base_pos + r) - (int)k0 + 1) : 0;
             const float m_old = valid ? m_run[rr] : -FLT_MAX;
-            float mx = m_old;
-            for (int j = (int)part; j < live; j += SPLIT) mx = max(mx, row[j] * sc);
+            /* S is read once: this thread's scores into registers, the
+             * block's max beside them. */
+            float s[QW_FA_BK / SPLIT];
+            float mx = -FLT_MAX;
+#pragma unroll
+            for (uint k = 0; k < QW_FA_BK / SPLIT; k++) {
+                const int j = (int)(part + k * SPLIT);
+                s[k] = j < live ? row[j] * sc : -FLT_MAX;
+                mx = max(mx, s[k]);
+            }
             for (uint o = 1; o < SPLIT; o <<= 1) mx = max(mx, simd_shuffle_xor(mx, (ushort)o));
+            /* The running max moves only when a block passes it by more than
+             * QW_FA_SLACK, so the weights stay under e^8 -- well inside half --
+             * and in most blocks at depth no row moves and the output is not
+             * rescaled at all.  The softmax is the same: it is invariant to the
+             * constant taken out.  (-FLT_MAX + 8 is -FLT_MAX, so a row's first
+             * live block always moves it.) */
+            const bool moved = mx > m_old + QW_FA_SLACK;
+            const float mn = moved ? mx : m_old;
             float sum = 0.0f;
             if (rr < BQ)
-                for (int j = (int)part; j < (int)QW_FA_BK; j += SPLIT) {
-                    const float p = j < live ? exp(row[j] * sc - mx) : 0.0f;
+#pragma unroll
+                for (uint k = 0; k < QW_FA_BK / SPLIT; k++) {
+                    const int j = (int)(part + k * SPLIT);
+                    const float p = j < live ? exp(s[k] - mn) : 0.0f;
                     if (H) Ph[rr * QW_FA_BK + j] = half(p);
                     else   row[j] = p;
                     sum += p;
                 }
             for (uint o = 1; o < SPLIT; o <<= 1) sum += simd_shuffle_xor(sum, (ushort)o);
             if (rr < BQ && part == 0) {
-                const float al = valid ? exp(m_old - mx) : 1.0f;
-                if (valid) { m_run[rr] = mx; l_run[rr] = l_run[rr] * al + sum; }
+                const float al = valid && moved ? exp(m_old - mn) : 1.0f;
+                if (valid) { m_run[rr] = mn; l_run[rr] = l_run[rr] * al + sum; }
                 alpha[rr] = al;
+                if (al != 1.0f) rescale = true;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        if (rescale) {
 #pragma unroll
-        for (uint16_t i = 0; i < O.get_capacity(); ++i) {
-            if (!O.is_valid_element(i)) continue;
-            auto ix = O.get_multidimensional_index(i);   /* (d, row) in the tile */
-            O[i] *= alpha[ix[1]];
+            for (uint16_t i = 0; i < O.get_capacity(); ++i) {
+                if (!O.is_valid_element(i)) continue;
+                auto ix = O.get_multidimensional_index(i);   /* (d, row) in the tile */
+                O[i] *= alpha[ix[1]];
+            }
         }
         auto vb = V.slice(0, k0);
         if constexpr (H) pv.run(Pt, vb, O);

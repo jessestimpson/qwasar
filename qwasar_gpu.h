@@ -473,7 +473,13 @@ void qw_op_attn(qw_cmd c, qw_ref out, qw_ref q, qw_ref kcache, qw_ref vcache,
  * 256-row chunk 32K deep over 16 layers (tools/bench/fabench): 108 ms, 30.6
  * TFLOP/s, against the float form's 275 ms (12.0) -- whose own best tiling
  * there, 16 x 256, reached only 13.4.  The half form at 16 x 128 with 8
- * simdgroups: 22-26. */
+ * simdgroups: 22-26.  Its softmax, reading S once and rescaling only when a
+ * row's max moves by more than QW_FA_SLACK, took 4K / 32K / 128K / 256K
+ * deep from 31.0 / 30.7 / 29.5 / 28.5 to 37.8 / 36.1 / 35.4 / 30.9-34.6.
+ * The ceiling without any softmax is ~40: 32 rows were slower than 16 even
+ * so (29.8 against 34.2 at 64-key blocks), padding threadgroup memory to
+ * 32 KB changed nothing, and one kv head for all 24 query heads -- perfect
+ * K/V sharing -- gained only 9-13% over four. */
 #define QW_FAH_BQ 16
 #define QW_FA_MIN_ROWS 16
 #define QW_ATTN_GQA 6

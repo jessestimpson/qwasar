@@ -89,17 +89,34 @@ at 123-131K; 279 overall.
 ## Steps, in the order the measurements give
 
 **1. Attention for long prefill** -- the 1M lever, 54% at 128K and rising.
-- `qw_attn_prefill_impl` is a threadgroup per query head (`tgid.y`), so each
-  K/V block is read by all 6 heads of its group. `qw_attn_masked_tensor`
-  (f8f4887) already tiles per kv head with its query heads as rows. Reading
-  K/V once instead of six times also spends less power, and power is what a
-  long prefill is short of, so this may gain more sustained than a cool
-  `fabench` shows.
-- The 32 KB of threadgroup memory is part of why the tile is 16 rows. Keeping
-  the softmax on the cooperative tensor instead of a float scores array in
-  threadgroup memory frees the room and drops barriers.
-- Target 31 -> 45+ TFLOP/s on `fabench`, and the loss past 64K back;
-  check against `tests/test_attn`.
+*Done in part (2026-10-15): the softmax, +17-22% on the kernel, +13-16% on a
+prefill's late chunks at 98-131K, sustained.* What was tried, `fabench`,
+cool, TFLOP/s at 4K / 32K:
+- **GQA sharing is not the lever.** One kv head for all 24 query heads --
+  every K/V block shared perfectly -- runs 33.8 against four heads' 30.9,
+  and 24 heads 24.9: the cache already serves most of the re-reads.
+- **Nor taller tiles.** With the softmax compiled out, 16 x 128 runs 40.0 /
+  38.5, 16 x 64 34.2 / 29.3, 32 x 64 29.8 / 25.7. Padding threadgroup
+  memory from 20 to 32 KB changed nothing, so it is not limiting occupancy.
+- **A simdgroup a query head, the scores in registers** (cooperative
+  tensors: `reduce_rows`, P fed to PV as a left input, which the API allows
+  only within one simdgroup) is correct and 3.5 / 3.4 -- single-simdgroup
+  matmuls of 8 rows are ~4.7 even with no softmax. Dropped.
+- **The softmax is what costs**: ~25% of the kernel (40 without it, 31
+  with). Reading S once into registers and moving a row's running max only
+  when a block passes it by more than 8 (weights stay under e^8, inside
+  half; the output is rescaled only when some row moved) took it to 37.8 /
+  36.1, 35.4 at 128K. The lazy rescale alone was 32.7 / 32.5. Greedy output
+  is unchanged, `test_forward`'s drift against mlx-vlm too (logits 2.24e-2).
+- End to end, `qwbench`, HEAD's kernel against this, two alternating pairs
+  from 45 C: 4K and 32K level (attention is 2-22% there); 128K overall
+  306 / 321 -> 339 / 349 t/s, its 98-123K window 212 / 243 -> 258 / 275,
+  123-131K 212 / 213 -> 235 / 246.
+
+Left: the other ~15% between this and the softmax-free ceiling, and that
+ceiling's own gap to a dense half matmul's 52.5. Both need a profiler that
+sees inside the kernel (Metal System Trace's counters) rather than more
+blind variants.
 
 **2. Push `pipe` toward the roof (34-40 -> ~45 TFLOP/s)** -- 72-89% of a
 token below 32K. The likely limit is the 4-bit unpack: at BM = 64 each
