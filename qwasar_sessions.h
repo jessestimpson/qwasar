@@ -55,6 +55,10 @@ typedef struct {
  * profile's own (--ctx); at least one. */
 int qw_profile_live_for(const qw_profile *p, int32_t ctx);
 
+/* Whether one session at max_ctx fits: what --ctx max asks before taking a
+ * window past the trained one. */
+bool qw_profile_fits_window(const qw_profile *p);
+
 /* Reads config.json and the shard headers under `model_path`; touches no
  * weights.  `working_set` 0 means ask Metal.  `reserve` is the fraction of
  * the working set to plan for, kept within 0.50 to 0.98; 0 means 0.85.

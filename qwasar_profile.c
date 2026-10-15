@@ -254,3 +254,13 @@ int qw_profile_live_for(const qw_profile *p, int32_t ctx) {
     if (live > 4) live = 4;
     return live < 1 ? 1 : live;
 }
+
+/* Whether one session at the model's whole window -- YaRN's extension
+ * included -- fits beside the weights in the share of the working set the
+ * profile spends.  In the host cache mode the profile's context is already
+ * the largest that both the GPU and host memory hold, up to the window. */
+bool qw_profile_fits_window(const qw_profile *p) {
+    if (p->host_per_token) return p->ctx >= p->max_ctx;
+    const double for_sessions = (double)p->working_set * p->reserve - (double)p->weights;
+    return for_sessions >= (double)p->fixed + (double)p->max_ctx * (double)p->kv_per_token;
+}

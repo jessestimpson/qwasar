@@ -170,12 +170,16 @@ public final class ServerController {
         // The server derives its context and live sessions from the model and
         // the machine (API.md §4.1) unless the user set them (contextOverride,
         // liveSessionsOverride -- the config session's server_context and
-        // server_live_sessions), and its API clients reason unless told not
+        // server_live_sessions).  Left automatic, the context is asked for as
+        // "max": the model's whole window where one session of it fits -- a
+        // YaRN model's 1M on a machine with the room -- and the server's own
+        // choice otherwise, which for every other model is the same thing.
+        // And its API clients reason unless told not
         // to (apiThinking, the menu's Thinking for API Clients).  --max-tokens 0 leaves a
         // compat request's output bounded only by the window's room.
         var args = ["-m", model, "--port", String(port), "--exit-on-eof", "--max-tokens", "0", "-v"]
         if let stateDir { args += ["--state-dir", stateDir.path] }
-        if let c = contextOverride { args += ["--ctx", String(c)] }
+        args += ["--ctx", contextOverride.map(String.init) ?? "max"]
         if let l = liveSessionsOverride { args += ["--live", String(l)] }
         if let r = memoryReserve { args += ["--reserve", String(format: "%.2f", r)] }
         if longContext { args.append("--host-cache") }

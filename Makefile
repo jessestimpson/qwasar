@@ -118,7 +118,7 @@ QWASAR_TEST_MTP ?= $(HOME)/.cache/qwasar/mtp/Qwen3.8-27B-MTP-bf16
 TESTS := tests/test_json tests/test_toolcall tests/test_sample tests/test_tokenizer tests/test_qmv tests/test_tmm tests/test_ops \
          tests/test_gdn tests/test_attn tests/test_kvstore tests/test_mtp tests/test_verify tests/test_vision tests/test_forward \
          tests/test_select tests/test_tui tests/test_flashnext tests/test_sparse tests/test_tokenizer_marks \
-         tests/test_flashnext_real tests/test_chat_qwen4
+         tests/test_flashnext_real tests/test_chat_qwen4 tests/test_profile
 
 tests/test_flashnext: tests/test_flashnext.c $(CORE_OBJS) qwasar.h qwasar_gpu.h qwasar_model.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_flashnext.c $(CORE_OBJS) $(LDLIBS)
@@ -142,6 +142,9 @@ tests/test_chat_qwen4: tests/test_chat_qwen4.c qwasar_tokenizer.o qwasar_json.o 
 
 tests/test_tui: tests/test_tui.c qwasar_tui.o linenoise.o qwasar_tui.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_tui.c qwasar_tui.o linenoise.o $(LDLIBS)
+
+tests/test_profile: tests/test_profile.c qwasar_profile.o $(CORE_OBJS) qwasar_sessions.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_profile.c qwasar_profile.o $(CORE_OBJS) $(LDLIBS)
 
 tests/test_json: tests/test_json.c qwasar_json.o qwasar_json.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_json.c qwasar_json.o $(LDLIBS)

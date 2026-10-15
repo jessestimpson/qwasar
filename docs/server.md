@@ -79,8 +79,10 @@ session rather than risking a stale prefix match (two different pictures render
 to identical placeholder tokens).
 
 `/v1/responses` and `/v1/completions` return 501. `qwasar-server --help`
-lists the options, including `--ctx`, `--live` (sessions held in memory at
-once), and `--state-dir`.
+lists the options, including `--ctx` (a number, or `max`: the model's whole
+window -- a YaRN model's extension included -- where one session of it fits,
+and the default otherwise), `--live` (sessions held in memory at once), and
+`--state-dir`.
 
 ## Checkpoints
 

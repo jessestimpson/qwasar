@@ -208,9 +208,13 @@ then ask for the context explicitly:
 ```
 
 Without `--ctx` the server still sizes context within the trained window; with
-it, the live set is resized to what fits (one session at 1M). YaRN is static,
-so it is on for short prompts too, where it may cost a little -- keep the
-plain directory for everyday use. Flash-Next has no YaRN path yet.
+it, the live set is resized to what fits (one session at 1M). `--ctx max`
+takes the model's whole window where one session of it fits beside the weights,
+and the default otherwise -- for a model without YaRN that is the same thing.
+Qwasar.app asks for `max` while its context is automatic, so choosing the 1M
+directory as its model is all it takes there, on a machine with the room. YaRN
+is static, so it is on for short prompts too, where it may cost a little --
+keep the plain directory for everyday use. Flash-Next has no YaRN path yet.
 
 On the M5 Max, a needle planted at token ~294K of a 334K-token prompt was
 found (greedy), and one at 31K of 62K; the 334K prefill took 47 minutes

@@ -1374,9 +1374,11 @@ static void usage(FILE *out) {
         "  -m, --model <dir>   model directory; default ./qwasar-model\n"
         "      --host <addr>   bind address (default 127.0.0.1)\n"
         "      --port <n>      port (default 8080)\n"
-        "      --ctx <n>       context size in tokens (default: what the machine\n"
+        "      --ctx <n|max>   context size in tokens (default: what the machine\n"
         "                      holds beside the weights, up to the trained window;\n"
-        "                      past it, to YaRN's, only when set here)\n"
+        "                      past it, to YaRN's, only when set here).  max: the\n"
+        "                      model's whole window where one session of it fits,\n"
+        "                      else the default\n"
         "      --live <n>      sessions kept in memory at once (default: from the\n"
         "                      same arithmetic; 1 on a 32 GB machine)\n"
         "      --reserve <f>   fraction of the GPU memory limit to plan the context\n"
@@ -1457,13 +1459,18 @@ int main(int argc, char **argv) {
     int host_tokens = QWASAR_KV_HOST_TOKENS;
     bool cors = false;
     bool exit_on_eof = false;
+    bool ctx_max = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if ((!strcmp(a, "-m") || !strcmp(a, "--model")) && i + 1 < argc) opts.model_path = argv[++i];
         else if (!strcmp(a, "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(a, "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(a, "--ctx") && i + 1 < argc) so.ctx = atoi(argv[++i]);
+        else if (!strcmp(a, "--ctx") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "max")) ctx_max = true;
+            else so.ctx = atoi(v);
+        }
         else if (!strcmp(a, "--live") && i + 1 < argc) so.live = atoi(argv[++i]);
         else if (!strcmp(a, "--reserve") && i + 1 < argc) reserve = atof(argv[++i]);
         else if (!strcmp(a, "--host-cache")) host_cache = true;
@@ -1506,6 +1513,19 @@ int main(int argc, char **argv) {
     if (!qw_profile_derive(opts.model_path, 0, reserve, host_cache ? host_tokens : 0, &prof, err, sizeof err)) {
         fprintf(stderr, "qwasar-server: %s\n", err);
         return 1;
+    }
+    /* --ctx max: the model's whole window -- a YaRN model's extension -- where
+     * one session of it fits beside the weights; otherwise what the profile
+     * chose, as with no --ctx at all.  For a model without YaRN the whole
+     * window is the trained one, so it changes nothing there. */
+    if (ctx_max && so.ctx <= 0) {
+        if (prof.max_ctx > prof.ctx && qw_profile_fits_window(&prof)) {
+            so.ctx = prof.max_ctx;
+            qw_log("context: the model's whole window, %d tokens -- one session of it fits", prof.max_ctx);
+        } else if (prof.max_ctx > prof.native_ctx) {
+            qw_log("context: %d tokens, the profile's; the model's whole window, %d, does not fit here",
+                   prof.ctx, prof.max_ctx);
+        }
     }
     opts.context_size = so.ctx > 0 ? so.ctx : prof.ctx;
     if (prof.host_per_token) opts.kv_host_tokens = host_tokens;
