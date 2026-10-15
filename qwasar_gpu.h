@@ -106,6 +106,18 @@ void qw_op_qmat_q4(qw_cmd c, qw_ref y, qw_ref x,
                    qw_ref w, qw_ref scales, qw_ref biases,
                    int32_t k, int32_t n, int32_t rows, int32_t group);
 
+/* The same, given x's half twin xh as well ([rows, k] fp16, x rounded):
+ * where the product runs on pipe it reads xh, which costs it half the
+ * bytes and no conversion; every other path reads x.  y is the same either
+ * way.  xh may be qw_ref_at(NULL, 0). */
+void qw_op_qmat_q4_xh(qw_cmd c, qw_ref y, qw_ref x, qw_ref xh,
+                      qw_ref w, qw_ref scales, qw_ref biases,
+                      int32_t k, int32_t n, int32_t rows, int32_t group);
+
+/* Whether prefill's matmuls run on pipe here (an M5, QWASAR_TMM unset or
+ * "pipe"): where they do, a half twin of their input is worth writing. */
+bool qw_tmm_pipe_default(void);
+
 /* Several one-token matvecs sharing their input x [1, k] and group size, in
  * one dispatch (at most 4; k >= 2048, else false and nothing encoded). */
 typedef struct { qw_ref y, w, scales, biases; int32_t n; } qw_qmv_part;
@@ -143,6 +155,16 @@ bool qw_gpu_has_matrix_units(void);
 bool qw_op_tmm_q4(qw_cmd c, qw_tmm_kind kind, qw_ref y, qw_ref x,
                   qw_ref w, qw_ref scales, qw_ref biases,
                   int32_t k, int32_t n, int32_t rows, int32_t group);
+
+/* pipe over x that is already half ([rows, k] fp16): the same y, bit for
+ * bit, as qw_op_tmm_q4's pipe over the float x it was rounded from.
+ * Returns false, encoding nothing, where pipe would decline. */
+bool qw_op_tmm_q4_xh(qw_cmd c, qw_ref y, qw_ref xh, qw_ref w, qw_ref scales, qw_ref biases,
+                     int32_t k, int32_t n, int32_t rows, int32_t group);
+
+/* dst[i] = (half)src[i], n a multiple of 4.  Tensor-op library; false
+ * where it is unavailable. */
+bool qw_op_f32_to_f16(qw_cmd c, qw_ref dst, qw_ref src, size_t n);
 
 /* Tiling for the tensor-op matmuls, injected into their compile like the
  * qmm constants below: BM tokens by BN weight rows per threadgroup, K in
@@ -288,6 +310,10 @@ void qw_op_qmvb_q4(qw_cmd c, qw_ref y, qw_ref x,
  * wants (see metal/norm.metal). */
 void qw_op_rms_norm(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight,
                     int32_t dim, int32_t rows, float eps, float out_scale);
+/* The same, also writing y as half into yh where yh.buf is set: the twin a
+ * prefill matmul reads (qw_op_qmat_q4_xh).  So for the _h forms below. */
+void qw_op_rms_norm_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight,
+                      int32_t dim, int32_t rows, float eps, float out_scale);
 
 /* Two RMS norms into one [rows, 2 * dim] buffer: norm_e(e) then norm_h(h).
  * The MTP head's fusion step; the concatenation order is the head's. */
@@ -326,9 +352,12 @@ void qw_op_vision_attn(qw_cmd c, qw_ref out, qw_ref qkv, int32_t tokens,
 /* rms_norm(x, weight) * silu(gate) -- the gated-delta output norm. */
 void qw_op_rms_norm_gated(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref gate,
                           int32_t dim, int32_t rows, float eps, float out_scale);
+void qw_op_rms_norm_gated_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight, qw_ref gate,
+                            int32_t dim, int32_t rows, float eps, float out_scale);
 
 /* y = silu(gate) * up, elementwise over n values. */
 void qw_op_swiglu(qw_cmd c, qw_ref y, qw_ref gate, qw_ref up, int32_t n);
+void qw_op_swiglu_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref gate, qw_ref up, int32_t n);
 
 /* ---- gated delta ----------------------------------------------------------
  *
@@ -405,6 +434,7 @@ float qw_yarn_mscale(float factor);
 
 void qw_op_add_inplace(qw_cmd c, qw_ref y, qw_ref x, int32_t n);
 void qw_op_mul_sigmoid(qw_cmd c, qw_ref y, qw_ref gate, int32_t n);
+void qw_op_mul_sigmoid_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref gate, int32_t n);
 
 /* dst[r, 0:len] = src[r, offset:offset+len] -- de-strides a column range. */
 void qw_op_slice_rows(qw_cmd c, qw_ref dst, qw_ref src,
@@ -645,6 +675,8 @@ void qw_op_scale_rows_sigmoid(qw_cmd c, qw_ref y, qw_ref g, int32_t rows, int32_
 /* rms_norm(x, weight) * sigmoid(gate): the family's delta-net output gate. */
 void qw_op_rms_norm_gated_sigmoid(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref gate,
                                   int32_t dim, int32_t rows, float eps, float out_scale);
+void qw_op_rms_norm_gated_sigmoid_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight, qw_ref gate,
+                                    int32_t dim, int32_t rows, float eps, float out_scale);
 /* QSA: block scores for `rows` queries against a layer's raw index-key
  * cache; then the top-k blocks (plus the tail) into a byte mask over cache
  * positions; then attention that sees only masked-in positions. */

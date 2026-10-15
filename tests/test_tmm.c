@@ -233,6 +233,76 @@ static void bench(const char *label, int32_t k, int32_t n, int32_t rows, int32_t
     qw_buf_free(yb);
 }
 
+/* pipe over half x, already rounded, against pipe over the float x it was
+ * rounded from: pipe rounds x to half as it stages it, so y must agree to
+ * the bit. */
+static void test_xh(int32_t k, int32_t n, int32_t rows, int32_t group, uint32_t seed) {
+    qweight q = make_weight(k, n, group, seed);
+    const size_t nx = (size_t)rows * k;
+    qw_buf xb = qw_buf_alloc(nx * sizeof(float)), hb = qw_buf_alloc(nx * sizeof(uint16_t));
+    qw_buf y1 = qw_buf_alloc((size_t)rows * n * sizeof(float)), y2 = qw_buf_alloc((size_t)rows * n * sizeof(float));
+    float *x = qw_buf_contents(xb);
+    uint32_t r = seed * 7 + 1;
+    for (size_t i = 0; i < nx; i++) x[i] = rng_unit(&r);
+    memset(qw_buf_contents(y2), 0xCD, (size_t)rows * n * sizeof(float));
+    qw_ref w = qw_ref_at(q.buf, q.w_off), s = qw_ref_at(q.buf, q.s_off), b = qw_ref_at(q.buf, q.b_off);
+    qw_cmd c = qw_cmd_begin();
+    bool ok = qw_op_tmm_q4(c, QW_TMM_PIPE, qw_ref_at(y1, 0), qw_ref_at(xb, 0), w, s, b, k, n, rows, group);
+    ok = ok && qw_op_f32_to_f16(c, qw_ref_at(hb, 0), qw_ref_at(xb, 0), nx);
+    ok = ok && qw_op_tmm_q4_xh(c, qw_ref_at(y2, 0), qw_ref_at(hb, 0), w, s, b, k, n, rows, group);
+    qw_cmd_wait(c);
+    CHECK(ok && !qw_cmd_error(c), "pipe xh k=%d n=%d rows=%d: declined or failed", k, n, rows);
+    qw_cmd_free(c);
+    CHECK(!memcmp(qw_buf_contents(y1), qw_buf_contents(y2), (size_t)rows * n * sizeof(float)),
+          "pipe xh k=%d n=%d rows=%d g=%d: differs from pipe over float x", k, n, rows, group);
+    printf("  pipe xh k=%-5d n=%-5d rows=%-4d g=%-2d  bit-identical to pipe\n", k, n, rows, group);
+    qw_buf_free(xb); qw_buf_free(hb); qw_buf_free(y1); qw_buf_free(y2); qw_buf_free(q.buf);
+}
+
+/* --sustain <secs> <f32|cvt|xh>: the 27B's gate_proj at a 256-row chunk, 16
+ * to a command buffer as a chunk's layers would be, run back to back for
+ * secs, its rate printed every 5 s -- past the few seconds a cool start
+ * holds, into the power limit a long prefill runs at.  f32 is pipe as the
+ * engine calls it; cvt rounds x to half first, in the same command; xh
+ * starts from half x, as a producer writing half would leave it. */
+static void sustain(double secs, const char *mode) {
+    const int32_t k = 5120, n = 17408, rows = 256, group = 64, per_cb = 16;
+    qweight q = make_weight(k, n, group, 7);
+    const size_t nx = (size_t)rows * k;
+    qw_buf xb = qw_buf_alloc(nx * sizeof(float)), hb = qw_buf_alloc(nx * sizeof(uint16_t));
+    qw_buf yb = qw_buf_alloc((size_t)rows * n * sizeof(float));
+    float *x = qw_buf_contents(xb);
+    uint32_t r = 99;
+    for (size_t i = 0; i < nx; i++) x[i] = rng_unit(&r);
+    qw_ref w = qw_ref_at(q.buf, q.w_off), s = qw_ref_at(q.buf, q.s_off), b = qw_ref_at(q.buf, q.b_off);
+    const int m = !strcmp(mode, "xh") ? 2 : !strcmp(mode, "cvt") ? 1 : 0;
+    if (m == 2) { qw_cmd c = qw_cmd_begin(); qw_op_f32_to_f16(c, qw_ref_at(hb, 0), qw_ref_at(xb, 0), nx); qw_cmd_wait(c); qw_cmd_free(c); }
+    const double flop = 2.0 * k * n * rows * per_cb;
+    const double t0 = now();
+    double tw = t0; long nw = 0;
+    printf("sustain %s:", mode);
+    while (now() - t0 < secs) {
+        qw_cmd c = qw_cmd_begin();
+        for (int i = 0; i < per_cb; i++) {
+            if (m == 0) qw_op_tmm_q4(c, QW_TMM_PIPE, qw_ref_at(yb, 0), qw_ref_at(xb, 0), w, s, b, k, n, rows, group);
+            else {
+                if (m == 1) qw_op_f32_to_f16(c, qw_ref_at(hb, 0), qw_ref_at(xb, 0), nx);
+                qw_op_tmm_q4_xh(c, qw_ref_at(yb, 0), qw_ref_at(hb, 0), w, s, b, k, n, rows, group);
+            }
+        }
+        qw_cmd_wait(c);
+        qw_cmd_free(c);
+        nw++;
+        if (now() - tw >= 5.0) {
+            printf(" %.1f", flop * nw / (now() - tw) / 1e12);
+            fflush(stdout);
+            tw = now(); nw = 0;
+        }
+    }
+    printf("  TFLOP/s per 5 s\n");
+    qw_buf_free(xb); qw_buf_free(hb); qw_buf_free(yb); qw_buf_free(q.buf);
+}
+
 int main(int argc, char **argv) {
     /* qw_op_qmm_q4 runs the dequant form by default; the comparison has to be
      * against the simdgroup kernel itself, whatever the caller set. */
@@ -249,6 +319,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (argc > 3 && !strcmp(argv[1], "--sustain")) {
+        sustain(atof(argv[2]), argv[3]);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--bench")) {
         bench("27B mlp.gate_proj", 5120, 17408, 256, 64);
         bench("27B mlp.gate_proj", 5120, 17408, 1024, 64);
@@ -266,6 +340,10 @@ int main(int argc, char **argv) {
     /* Both group sizes; n ragged against QW_TMM_BN and smaller than it (the
      * delta layer's 48-row gates); rows of one, ragged, exactly a tile, and
      * several tiles; k from one BK step to a long contraction. */
+    /* pipe over half x: a ragged tile and a long contraction. */
+    test_xh(2560, 200, 37, 64, 11);
+    test_xh(5120, 1000, 256, 64, 12);
+    test_xh(2560, 640, 64, 32, 13);
     test_case(2560, 512, 64, 64, 1);
     test_case(2560, 48, 37, 64, 2);
     test_case(2560, 200, 1, 64, 3);

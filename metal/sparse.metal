@@ -762,6 +762,7 @@ kernel void qw_rms_norm_gated_sigmoid(
     device const float   *gate [[buffer(2)]],
     device       float   *y    [[buffer(3)]],
     constant qw_norm_args &a   [[buffer(4)]],
+    device       half    *yh   [[buffer(5)]],   /* [rows, dim] if a.half_out */
     uint tgid [[threadgroup_position_in_grid]],
     uint tid  [[thread_position_in_threadgroup]],
     uint ntg  [[threads_per_threadgroup]],
@@ -773,12 +774,15 @@ kernel void qw_rms_norm_gated_sigmoid(
     device const float *xr = x    + (ulong)tgid * a.dim;
     device const float *gr = gate + (ulong)tgid * a.dim;
     device       float *yr = y    + (ulong)tgid * a.dim;
+    device       half  *yhr = yh  + (ulong)tgid * a.dim;
     float sumsq = qw_row_sumsq(xr, a.dim, tid, ntg, sgid, nsg, lane, partial);
     const float inv = rsqrt(sumsq / float(a.dim) + a.eps) * a.out_scale;
     for (uint i = tid; i < a.dim; i += ntg) {
         float v = xr[i] * inv;
         if (a.has_weight) v *= qw_bf16_to_f32(w[i]);
-        yr[i] = v * qw_sigmoid(gr[i]);
+        v *= qw_sigmoid(gr[i]);
+        yr[i] = v;
+        if (a.half_out) yhr[i] = half(v);
     }
 }
 

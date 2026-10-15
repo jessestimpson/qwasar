@@ -49,6 +49,16 @@ struct qwasar_session {
     qw_buf mlp_gate, mlp_up, mlp_act;            /* mlp */
     qw_buf logits;
 
+    /* Half twins of the four activations a prefill matmul reads, written by
+     * their producers beside the float ones, where the matmuls run on pipe
+     * (qw_tmm_pipe_default) -- half the bytes per read and no conversion,
+     * worth ~6% of a matmul at sustained power.  half_acts: they exist.
+     * hn_half: hn's is current, which only the 27B's norms make it (the
+     * delta layer is shared with Flash-Next, whose hn comes from elsewhere);
+     * the other three are written and read within one layer function. */
+    qw_buf hn_h, gdn_norm_h, attn_out_h, mlp_act_h;
+    bool   half_acts, hn_half;
+
     /* ---- MTP draft head -------------------------------------------------
      *
      * The head runs only after a base forward has completed, so it borrows
@@ -159,11 +169,16 @@ qw_ref qw_off(qw_buf b, size_t elems);
 
 /* Shared encoders. */
 void qw_encode_qlinear(qw_cmd c, const qw_qlinear *ql, qw_ref out, qw_ref in, int32_t rows);
+/* The same, given in's half twin (qw_ref_at(NULL, 0) for none). */
+void qw_encode_qlinear_h(qw_cmd c, const qw_qlinear *ql, qw_ref out, qw_ref in, qw_ref in_h,
+                         int32_t rows);
 /* Several projections of the same input, out[i] = ql[i] . in: one dispatch
  * for a single token (qw_op_qmv_q4_multi) where their shapes allow, else one
  * each. */
 void qw_encode_qlinear_many(qw_cmd c, qw_ref in, int32_t rows, int32_t count,
                             const qw_qlinear *const *ql, const qw_ref *out);
+void qw_encode_qlinear_many_h(qw_cmd c, qw_ref in, qw_ref in_h, int32_t rows, int32_t count,
+                              const qw_qlinear *const *ql, const qw_ref *out);
 /* Gated DeltaNet for one layer, reading s->hn and writing s->hn2; uses the
  * family's output gate (silu for the 27B, sigmoid for qwen4_exp). */
 void qw_encode_gated_delta_layer(qwasar_session *s, qw_cmd c, const qw_layer *L,

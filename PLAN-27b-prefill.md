@@ -147,7 +147,21 @@ less energy a token: fewer bytes moved and less work. The softmax change paid
 at depth because it removed work (a read of S, most rescales). So for long
 prefill, reorder what is left by joules, not cycles:
 - activations in half between ops, not float: every matmul reads x as fp32
-  and converts it, and every norm, residual and gate reads and writes it;
+  and converts it, and every norm, residual and gate reads and writes it.
+  *Done in part (2026-10-15) for the matmuls' inputs.* `test_tmm --sustain`,
+  gate_proj at 256 rows run for 60 s, the last 30 s: pipe over fp32 x 29.7 /
+  30.3 TFLOP/s, over x rounded to half first 30.8 / 31.4, over x already
+  half 31.9 / 31.8 (+6%); cool, all three ~40. So the four producers of a
+  prefill matmul's input -- the RMS norms (hn), the delta layer's gated norm,
+  the attention gate, SwiGLU -- write a half twin beside the float, and pipe
+  reads it; the twin is the rounding pipe applied anyway, so the output is
+  bit-identical (greedy output after a 20 KB prompt identical to HEAD's).
+  qwbench from 45 C, two pairs: 1K 714 / 716 -> 726 / 728 t/s, 4K 677 / 685
+  -> 698 / 710, 32K 496 / 485 -> 519 / 525 (+6%) -- more the longer the run,
+  as an energy saving should; 128K level overall (361 / 344 -> 355 / 354),
+  +2-4% in every window to 32K, the deep windows inside the runs' +-4%.
+  Flash-Next at 2K level (its one twin is the gated norm). Left: the
+  residual stream and the norms' own reads, still fp32;
 - fusing what shares an input or an output (the delta layer's four
   projections, gate + up with SwiGLU, residual into norm), now worth more
   than the ~1% their time suggested, since each round trip is energy;

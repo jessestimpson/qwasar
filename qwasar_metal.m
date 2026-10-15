@@ -724,6 +724,42 @@ bool qw_op_tmm_q4(qw_cmd c, qw_tmm_kind kind, qw_ref y, qw_ref x,
     return true;
 }
 
+bool qw_op_tmm_q4_xh(qw_cmd c, qw_ref y, qw_ref xh, qw_ref w, qw_ref scales, qw_ref biases,
+                     int32_t k, int32_t n, int32_t rows, int32_t group) {
+    if (!c || !c->enc || rows <= 0 || n <= 0) return false;
+    if (group == 0) group = 64;
+    if ((group != 32 && group != 64) || k % QW_TMP_BK != 0) return false;
+    id<MTLComputePipelineState> ps = qw_tmm_pipeline([NSString stringWithFormat:@"qw_tmm_q4_pipeh_g%d", group]);
+    if (!ps) return false;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c->enc;
+    [enc setComputePipelineState:ps];
+    qw_set(enc, w, 0);
+    qw_set(enc, scales, 1);
+    qw_set(enc, biases, 2);
+    qw_set(enc, xh, 3);
+    qw_set(enc, y, 4);
+    qw_matmul_args args = { (uint32_t)k, (uint32_t)n, (uint32_t)rows };
+    [enc setBytes:&args length:sizeof args atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + QW_TMP_BN - 1) / QW_TMP_BN,
+                                          ((NSUInteger)rows + QW_TMP_BM - 1) / QW_TMP_BM, 1)
+        threadsPerThreadgroup:MTLSizeMake(32 * QW_TMP_SG, 1, 1)];
+    return true;
+}
+
+bool qw_op_f32_to_f16(qw_cmd c, qw_ref dst, qw_ref src, size_t n) {
+    if (!c || !c->enc || n % 4) return false;
+    id<MTLComputePipelineState> ps = qw_tmm_pipeline(@"qw_f32_to_f16");
+    if (!ps) return false;
+    const uint32_t n4 = (uint32_t)(n / 4);
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c->enc;
+    [enc setComputePipelineState:ps];
+    qw_set(enc, src, 0);
+    qw_set(enc, dst, 1);
+    [enc setBytes:&n4 length:sizeof n4 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return true;
+}
+
 /* Which kernel qw_op_qmm_q4 runs.  A tensor-op form is the default: on an M4
  * the dequant form measured 2.9-3.0 TFLOP/s on the 27B's MLP shapes against
  * qmm's 1.7-2.0, and took a 2,069-token prefill from 34-38 to 41-50 tok/s
@@ -749,6 +785,10 @@ static qw_tmm_choice qw_tmm_choose(void) {
     }
     qw_tmm_choice ch = { (qw_tmm_kind)(state & 0xF), (state >> 4) != 0 };
     return ch;
+}
+
+bool qw_tmm_pipe_default(void) {
+    return qw_tmm_choose().kind == QW_TMM_PIPE && qw_tmm_available();
 }
 
 /* The command's scratch for partial results, at least `need` bytes; nil if it
@@ -813,9 +853,28 @@ static bool qw_qmm_q4_splitk(qw_cmd c, qw_ref y, qw_ref x, qw_ref w, qw_ref scal
     return true;
 }
 
+static void qw_qmm_q4(qw_cmd c, qw_ref y, qw_ref x, qw_ref xh,
+                      qw_ref w, qw_ref scales, qw_ref biases,
+                      int32_t k, int32_t n, int32_t rows, int32_t group);
+
 void qw_op_qmm_q4(qw_cmd c, qw_ref y, qw_ref x,
                   qw_ref w, qw_ref scales, qw_ref biases,
                   int32_t k, int32_t n, int32_t rows, int32_t group) {
+    qw_qmm_q4(c, y, x, qw_ref_at(NULL, 0), w, scales, biases, k, n, rows, group);
+}
+
+/* pipe over xh where pipe is what runs, x everywhere else. */
+static bool qw_tmm_q4_x(qw_cmd c, qw_tmm_kind kind, qw_ref y, qw_ref x, qw_ref xh,
+                        qw_ref w, qw_ref scales, qw_ref biases,
+                        int32_t k, int32_t n, int32_t rows, int32_t group) {
+    if (kind == QW_TMM_PIPE && xh.buf
+        && qw_op_tmm_q4_xh(c, y, xh, w, scales, biases, k, n, rows, group)) return true;
+    return qw_op_tmm_q4(c, kind, y, x, w, scales, biases, k, n, rows, group);
+}
+
+static void qw_qmm_q4(qw_cmd c, qw_ref y, qw_ref x, qw_ref xh,
+                      qw_ref w, qw_ref scales, qw_ref biases,
+                      int32_t k, int32_t n, int32_t rows, int32_t group) {
     if (!c || !c->enc) return;
     /* The tile walks K in steps of 32 with no remainder handling; every
      * projection in this model has k divisible by 64, so refuse loudly rather
@@ -825,7 +884,7 @@ void qw_op_qmm_q4(qw_cmd c, qw_ref y, qw_ref x,
         return;
     }
     const qw_tmm_choice tmm = qw_tmm_choose();
-    if (tmm.forced && qw_op_tmm_q4(c, tmm.kind, y, x, w, scales, biases, k, n, rows, group)) return;
+    if (tmm.forced && qw_tmm_q4_x(c, tmm.kind, y, x, xh, w, scales, biases, k, n, rows, group)) return;
     /* pipe outruns qmm's split-K on narrow shapes too, once it has a few
      * tiles to spread: on the M5 Max Flash-Next's mixer down-projection
      * (n 320, 1024 rows, 48 tiles) 0.49 -> 0.24 ms, its delta gates (n 64,
@@ -833,11 +892,11 @@ void qw_op_qmm_q4(qw_cmd c, qw_ref y, qw_ref x,
      * faster split, 0.21 against 0.27. */
     if (tmm.kind == QW_TMM_PIPE
         && ((NSUInteger)n + QW_TMP_BN - 1) / QW_TMP_BN * (((NSUInteger)rows + QW_TMP_BM - 1) / QW_TMP_BM) >= 16
-        && qw_op_tmm_q4(c, tmm.kind, y, x, w, scales, biases, k, n, rows, group)) return;
+        && qw_tmm_q4_x(c, tmm.kind, y, x, xh, w, scales, biases, k, n, rows, group)) return;
     const NSUInteger tiles_n = ((NSUInteger)n + QW_QMM_BN - 1) / QW_QMM_BN;
     const NSUInteger tiles_m = ((NSUInteger)rows + QW_QMM_BM - 1) / QW_QMM_BM;
     if (qw_qmm_q4_splitk(c, y, x, w, scales, biases, k, n, rows, group, tiles_n * tiles_m)) return;
-    if (tmm.kind && qw_op_tmm_q4(c, tmm.kind, y, x, w, scales, biases, k, n, rows, group)) return;
+    if (tmm.kind && qw_tmm_q4_x(c, tmm.kind, y, x, xh, w, scales, biases, k, n, rows, group)) return;
     id<MTLComputePipelineState> ps = qw_pipeline_q(@"qw_qmm_q4_g64", group);
     if (!ps) return;
 
@@ -961,15 +1020,21 @@ void qw_op_dmm_bf16(qw_cmd c, qw_ref y, qw_ref x, qw_ref w,
 void qw_op_qmat_q4(qw_cmd c, qw_ref y, qw_ref x,
                    qw_ref w, qw_ref scales, qw_ref biases,
                    int32_t k, int32_t n, int32_t rows, int32_t group) {
+    qw_op_qmat_q4_xh(c, y, x, qw_ref_at(NULL, 0), w, scales, biases, k, n, rows, group);
+}
+
+void qw_op_qmat_q4_xh(qw_cmd c, qw_ref y, qw_ref x, qw_ref xh,
+                      qw_ref w, qw_ref scales, qw_ref biases,
+                      int32_t k, int32_t n, int32_t rows, int32_t group) {
     if (rows >= QW_QMM_MIN_ROWS && k % 32 == 0)
-        qw_op_qmm_q4(c, y, x, w, scales, biases, k, n, rows, group);
+        qw_qmm_q4(c, y, x, xh, w, scales, biases, k, n, rows, group);
     else if (rows > 1)
         qw_op_qmvb_q4(c, y, x, w, scales, biases, k, n, rows, group);
     else
         qw_op_qmv_q4(c, y, x, w, scales, biases, k, n, rows, group);
 }
 
-typedef struct { uint32_t dim, rows; float eps, out_scale; uint32_t has_weight; } qw_norm_args;
+typedef struct { uint32_t dim, rows; float eps, out_scale; uint32_t has_weight, half_out; } qw_norm_args;
 
 /* One threadgroup per row.  Width is capped at the row length rounded up to a
  * simd, so the dim-128 gated-delta norms do not launch 256 idle threads. */
@@ -982,6 +1047,11 @@ static MTLSize qw_norm_threads(int32_t dim) {
 
 void qw_op_rms_norm(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight,
                     int32_t dim, int32_t rows, float eps, float out_scale) {
+    qw_op_rms_norm_h(c, y, qw_ref_at(NULL, 0), x, weight, dim, rows, eps, out_scale);
+}
+
+void qw_op_rms_norm_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight,
+                      int32_t dim, int32_t rows, float eps, float out_scale) {
     if (!c || !c->enc) return;
     id<MTLComputePipelineState> ps = qw_pipeline(@"qw_rms_norm");
     if (!ps) return;
@@ -990,12 +1060,13 @@ void qw_op_rms_norm(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight,
     [enc setComputePipelineState:ps];
     qw_set(enc, x, 0);
     /* An absent weight still needs a bound buffer; the kernel guards on the
-     * has_weight flag rather than on the pointer. */
+     * has_weight flag rather than on the pointer.  So does an absent yh. */
     qw_set(enc, weight.buf ? weight : x, 1);
     qw_set(enc, y, 2);
     qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, out_scale,
-                          weight.buf ? 1u : 0u };
+                          weight.buf ? 1u : 0u, yh.buf ? 1u : 0u };
     [enc setBytes:&args length:sizeof args atIndex:3];
+    qw_set(enc, yh.buf ? yh : y, 4);
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
         threadsPerThreadgroup:qw_norm_threads(dim)];
 }
@@ -1014,7 +1085,7 @@ void qw_op_rms_norm_concat(qw_cmd c, qw_ref y, qw_ref e, qw_ref we,
     qw_set(enc, h, 2);
     qw_set(enc, wh, 3);
     qw_set(enc, y, 4);
-    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, 1.0f, 1u };
+    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, 1.0f, 1u, 0u };
     [enc setBytes:&args length:sizeof args atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
         threadsPerThreadgroup:qw_norm_threads(dim)];
@@ -1031,7 +1102,7 @@ void qw_op_layer_norm(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref bias,
     qw_set(enc, weight, 1);
     qw_set(enc, bias, 2);
     qw_set(enc, y, 3);
-    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, 1.0f, 1u };
+    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, 1.0f, 1u, 0u };
     [enc setBytes:&args length:sizeof args atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
         threadsPerThreadgroup:qw_norm_threads(dim)];
@@ -1102,6 +1173,11 @@ void qw_op_vision_attn(qw_cmd c, qw_ref out, qw_ref qkv, int32_t tokens,
 
 void qw_op_rms_norm_gated(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref gate,
                           int32_t dim, int32_t rows, float eps, float out_scale) {
+    qw_op_rms_norm_gated_h(c, y, qw_ref_at(NULL, 0), x, weight, gate, dim, rows, eps, out_scale);
+}
+
+void qw_op_rms_norm_gated_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight, qw_ref gate,
+                            int32_t dim, int32_t rows, float eps, float out_scale) {
     if (!c || !c->enc) return;
     id<MTLComputePipelineState> ps = qw_pipeline(@"qw_rms_norm_gated");
     if (!ps) return;
@@ -1113,13 +1189,14 @@ void qw_op_rms_norm_gated(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref ga
     qw_set(enc, gate, 2);
     qw_set(enc, y, 3);
     qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, out_scale,
-                          weight.buf ? 1u : 0u };
+                          weight.buf ? 1u : 0u, yh.buf ? 1u : 0u };
     [enc setBytes:&args length:sizeof args atIndex:4];
+    qw_set(enc, yh.buf ? yh : y, 5);
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
         threadsPerThreadgroup:qw_norm_threads(dim)];
 }
 
-typedef struct { uint32_t n; } qw_binary_args;
+typedef struct { uint32_t n, half_out; } qw_binary_args;
 
 typedef struct { uint32_t channels, rows, n_snap, snap_stride; } qw_conv_args;
 
@@ -1292,13 +1369,17 @@ void qw_op_add_inplace(qw_cmd c, qw_ref y, qw_ref x, int32_t n) {
     [enc setComputePipelineState:ps];
     qw_set(enc, y, 0);
     qw_set(enc, x, 1);
-    qw_binary_args args = { (uint32_t)n };
+    qw_binary_args args = { (uint32_t)n, 0u };
     [enc setBytes:&args length:sizeof args atIndex:2];
     [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void qw_op_mul_sigmoid(qw_cmd c, qw_ref y, qw_ref gate, int32_t n) {
+    qw_op_mul_sigmoid_h(c, y, qw_ref_at(NULL, 0), gate, n);
+}
+
+void qw_op_mul_sigmoid_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref gate, int32_t n) {
     if (!c || !c->enc) return;
     id<MTLComputePipelineState> ps = qw_pipeline(@"qw_mul_sigmoid");
     if (!ps) return;
@@ -1306,8 +1387,9 @@ void qw_op_mul_sigmoid(qw_cmd c, qw_ref y, qw_ref gate, int32_t n) {
     [enc setComputePipelineState:ps];
     qw_set(enc, y, 0);
     qw_set(enc, gate, 1);
-    qw_binary_args args = { (uint32_t)n };
+    qw_binary_args args = { (uint32_t)n, yh.buf ? 1u : 0u };
     [enc setBytes:&args length:sizeof args atIndex:2];
+    qw_set(enc, yh.buf ? yh : y, 3);
     [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -1560,6 +1642,10 @@ void qw_op_attn(qw_cmd c, qw_ref out, qw_ref q, qw_ref kcache, qw_ref vcache,
 }
 
 void qw_op_swiglu(qw_cmd c, qw_ref y, qw_ref gate, qw_ref up, int32_t n) {
+    qw_op_swiglu_h(c, y, qw_ref_at(NULL, 0), gate, up, n);
+}
+
+void qw_op_swiglu_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref gate, qw_ref up, int32_t n) {
     if (!c || !c->enc) return;
     id<MTLComputePipelineState> ps = qw_pipeline(@"qw_swiglu");
     if (!ps) return;
@@ -1569,8 +1655,9 @@ void qw_op_swiglu(qw_cmd c, qw_ref y, qw_ref gate, qw_ref up, int32_t n) {
     qw_set(enc, gate, 0);
     qw_set(enc, up, 1);
     qw_set(enc, y, 2);
-    qw_binary_args args = { (uint32_t)n };
+    qw_binary_args args = { (uint32_t)n, yh.buf ? 1u : 0u };
     [enc setBytes:&args length:sizeof args atIndex:3];
+    qw_set(enc, yh.buf ? yh : y, 4);
     [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -1914,10 +2001,17 @@ void qw_op_scale_rows_sigmoid(qw_cmd c, qw_ref y, qw_ref g, int32_t rows, int32_
 
 void qw_op_rms_norm_gated_sigmoid(qw_cmd c, qw_ref y, qw_ref x, qw_ref weight, qw_ref gate,
                                   int32_t dim, int32_t rows, float eps, float out_scale) {
+    qw_op_rms_norm_gated_sigmoid_h(c, y, qw_ref_at(NULL, 0), x, weight, gate, dim, rows, eps, out_scale);
+}
+
+void qw_op_rms_norm_gated_sigmoid_h(qw_cmd c, qw_ref y, qw_ref yh, qw_ref x, qw_ref weight, qw_ref gate,
+                                    int32_t dim, int32_t rows, float eps, float out_scale) {
     QW_BEGIN("qw_rms_norm_gated_sigmoid")
     qw_set(enc, x, 0); qw_set(enc, weight.buf ? weight : x, 1); qw_set(enc, gate, 2); qw_set(enc, y, 3);
-    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, out_scale, weight.buf ? 1u : 0u };
+    qw_norm_args args = { (uint32_t)dim, (uint32_t)rows, eps, out_scale, weight.buf ? 1u : 0u,
+                          yh.buf ? 1u : 0u };
     [enc setBytes:&args length:sizeof args atIndex:4];
+    qw_set(enc, yh.buf ? yh : y, 5);
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1) threadsPerThreadgroup:qw_norm_threads(dim)];
 }
 

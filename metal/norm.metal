@@ -19,6 +19,7 @@ struct qw_norm_args {
     float eps;
     float out_scale;   /* applied after normalisation, before the weight */
     uint  has_weight;  /* 0 for the unweighted L2 normalisations */
+    uint  half_out;    /* also write y as half, for a prefill matmul to read */
 };
 
 /* Sum of squares across a threadgroup: simd reduction, then one simdgroup
@@ -49,6 +50,7 @@ kernel void qw_rms_norm(
     device const ushort  *w  [[buffer(1)]],   /* [dim] bf16; ignored if !has_weight */
     device       float   *y  [[buffer(2)]],   /* [rows, dim] */
     constant qw_norm_args &a [[buffer(3)]],
+    device       half    *yh [[buffer(4)]],   /* [rows, dim] if a.half_out */
     uint tgid [[threadgroup_position_in_grid]],
     uint tid  [[thread_position_in_threadgroup]],
     uint ntg  [[threads_per_threadgroup]],
@@ -64,10 +66,12 @@ kernel void qw_rms_norm(
     float sumsq = qw_row_sumsq(xr, a.dim, tid, ntg, sgid, nsg, lane, partial);
     const float inv = rsqrt(sumsq / float(a.dim) + a.eps) * a.out_scale;
 
+    device half *yhr = yh + (ulong)tgid * a.dim;
     for (uint i = tid; i < a.dim; i += ntg) {
         float v = xr[i] * inv;
         if (a.has_weight) v *= qw_bf16_to_f32(w[i]);
         yr[i] = v;
+        if (a.half_out) yhr[i] = half(v);
     }
 }
 
@@ -82,6 +86,7 @@ kernel void qw_rms_norm_gated(
     device const float   *gate [[buffer(2)]],   /* [rows, dim] */
     device       float   *y    [[buffer(3)]],   /* [rows, dim] */
     constant qw_norm_args &a   [[buffer(4)]],
+    device       half    *yh   [[buffer(5)]],   /* [rows, dim] if a.half_out */
     uint tgid [[threadgroup_position_in_grid]],
     uint tid  [[thread_position_in_threadgroup]],
     uint ntg  [[threads_per_threadgroup]],
@@ -94,6 +99,7 @@ kernel void qw_rms_norm_gated(
     device const float *xr = x    + (ulong)tgid * a.dim;
     device const float *gr = gate + (ulong)tgid * a.dim;
     device       float *yr = y    + (ulong)tgid * a.dim;
+    device       half  *yhr = yh  + (ulong)tgid * a.dim;
 
     float sumsq = qw_row_sumsq(xr, a.dim, tid, ntg, sgid, nsg, lane, partial);
     const float inv = rsqrt(sumsq / float(a.dim) + a.eps) * a.out_scale;
@@ -101,7 +107,9 @@ kernel void qw_rms_norm_gated(
     for (uint i = tid; i < a.dim; i += ntg) {
         float v = xr[i] * inv;
         if (a.has_weight) v *= qw_bf16_to_f32(w[i]);
-        yr[i] = v * qw_silu(gr[i]);
+        v *= qw_silu(gr[i]);
+        yr[i] = v;
+        if (a.half_out) yhr[i] = half(v);
     }
 }
 

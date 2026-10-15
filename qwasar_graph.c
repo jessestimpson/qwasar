@@ -76,6 +76,15 @@ static bool qw_alloc_all(qwasar_session *s, char *err, size_t errcap) {
             return false;
         }
     }
+    /* The half twins, where something will read them.  Going without is
+     * only slower, so a failed allocation is not an error. */
+    if (qw_tmm_pipe_default()) {
+        if (!s->hn_h)       s->hn_h       = qw_buf_alloc((size_t)R * c->hidden_size * 2);
+        if (!s->gdn_norm_h) s->gdn_norm_h = qw_buf_alloc((size_t)R * sh->value_dim * 2);
+        if (!s->attn_out_h) s->attn_out_h = qw_buf_alloc((size_t)R * sh->q_dim * 2);
+        if (!s->mlp_act_h)  s->mlp_act_h  = qw_buf_alloc((size_t)R * c->intermediate_size * 2);
+        s->half_acts = s->hn_h && s->gdn_norm_h && s->attn_out_h && s->mlp_act_h;
+    }
 
     /* Cache and recurrent state.  These are the session's real memory cost:
      * the KV cache is allocated at full context length because the head-major
@@ -217,6 +226,7 @@ static void qw_session_release(qwasar_session *s) {
         &s->gq, &s->gk, &s->gv, &s->gdn_y, &s->gdn_norm,
         &s->qg, &s->q, &s->gate, &s->k, &s->v, &s->attn_out,
         &s->mlp_gate, &s->mlp_up, &s->mlp_act, &s->logits,
+        &s->hn_h, &s->gdn_norm_h, &s->attn_out_h, &s->mlp_act_h,
         &s->mtp_kcache, &s->mtp_vcache, &s->mtp_hidden, &s->mtp_tokens,
         &s->sel_out, &s->sel_scratch,
         &s->mtp_positions, &s->mtp_embed, &s->mtp_fused, &s->mtp_h,
@@ -259,6 +269,7 @@ bool qwasar_session_reset(qwasar_session *s, char *err, size_t errcap) {
     QW_KEEP(tokens); QW_KEEP(h); QW_KEEP(hn); QW_KEEP(hn2);
     QW_KEEP(qkv); QW_KEEP(z); QW_KEEP(a_proj); QW_KEEP(b_proj); QW_KEEP(g); QW_KEEP(beta);
     QW_KEEP(gq); QW_KEEP(gk); QW_KEEP(gv); QW_KEEP(gdn_y); QW_KEEP(gdn_norm);
+    QW_KEEP(hn_h); QW_KEEP(gdn_norm_h); QW_KEEP(attn_out_h); QW_KEEP(mlp_act_h);
     QW_KEEP(qg); QW_KEEP(q); QW_KEEP(gate); QW_KEEP(k); QW_KEEP(v); QW_KEEP(attn_out);
     QW_KEEP(mlp_gate); QW_KEEP(mlp_up); QW_KEEP(mlp_act); QW_KEEP(logits);
     QW_KEEP(mtp_kcache); QW_KEEP(mtp_vcache); QW_KEEP(mtp_hidden); QW_KEEP(mtp_tokens);
@@ -516,13 +527,23 @@ qw_ref qw_off(qw_buf b, size_t elems) { return qw_ref_at(b, elems * 4); }
 
 void qw_encode_qlinear(qw_cmd c, const qw_qlinear *ql, qw_ref out, qw_ref in,
                        int32_t rows) {
-    qw_op_qmat_q4(c, out, in, qw_tensor_ref(ql->weight), qw_tensor_ref(ql->scales),
-                  qw_tensor_ref(ql->biases), ql->in_features, ql->out_features, rows,
-                  ql->group_size);
+    qw_encode_qlinear_h(c, ql, out, in, qw_ref_at(NULL, 0), rows);
+}
+
+void qw_encode_qlinear_h(qw_cmd c, const qw_qlinear *ql, qw_ref out, qw_ref in, qw_ref in_h,
+                         int32_t rows) {
+    qw_op_qmat_q4_xh(c, out, in, in_h, qw_tensor_ref(ql->weight), qw_tensor_ref(ql->scales),
+                     qw_tensor_ref(ql->biases), ql->in_features, ql->out_features, rows,
+                     ql->group_size);
 }
 
 void qw_encode_qlinear_many(qw_cmd c, qw_ref in, int32_t rows, int32_t count,
                             const qw_qlinear *const *ql, const qw_ref *out) {
+    qw_encode_qlinear_many_h(c, in, qw_ref_at(NULL, 0), rows, count, ql, out);
+}
+
+void qw_encode_qlinear_many_h(qw_cmd c, qw_ref in, qw_ref in_h, int32_t rows, int32_t count,
+                              const qw_qlinear *const *ql, const qw_ref *out) {
     bool fuse = rows == 1 && count <= 4;
     for (int32_t i = 1; fuse && i < count; i++)
         fuse = ql[i]->in_features == ql[0]->in_features && ql[i]->group_size == ql[0]->group_size;
@@ -533,7 +554,13 @@ void qw_encode_qlinear_many(qw_cmd c, qw_ref in, int32_t rows, int32_t count,
                                       qw_tensor_ref(ql[i]->biases), ql[i]->out_features };
         if (qw_op_qmv_q4_multi(c, in, ql[0]->in_features, ql[0]->group_size, count, parts)) return;
     }
-    for (int32_t i = 0; i < count; i++) qw_encode_qlinear(c, ql[i], out[i], in, rows);
+    for (int32_t i = 0; i < count; i++) qw_encode_qlinear_h(c, ql[i], out[i], in, in_h, rows);
+}
+
+/* A half twin to write or read for a step of `rows`: only where the twins
+ * exist and the step is wide enough to reach the matmuls that read them. */
+static qw_ref qw_twin(const qwasar_session *s, qw_buf b, int32_t rows) {
+    return qw_ref_at(s->half_acts && rows >= QW_QMM_MIN_ROWS ? b : NULL, 0);
 }
 
 /* The same projection over a contiguous run of output rows, writing them at
@@ -561,7 +588,8 @@ void qw_encode_gated_delta_layer(qwasar_session *s, qw_cmd c,
     const size_t conv_stride = (size_t)(cfg->linear_conv_kernel_dim - 1) * sh->conv_dim;
     const size_t ssm_stride  = (size_t)hv * dv * dk;
 
-    qw_encode_qlinear_many(c, qw_ref_at(s->hn, 0), rows, 4,
+    qw_encode_qlinear_many_h(c, qw_ref_at(s->hn, 0),
+        s->hn_half ? qw_twin(s, s->hn_h, rows) : qw_ref_at(NULL, 0), rows, 4,
         (const qw_qlinear *const[]){ &L->in_proj_qkv, &L->in_proj_z, &L->in_proj_a, &L->in_proj_b },
         (const qw_ref[]){ qw_ref_at(s->qkv, 0), qw_ref_at(s->z, 0),
                           qw_ref_at(s->a_proj, 0), qw_ref_at(s->b_proj, 0) });
@@ -636,16 +664,18 @@ void qw_encode_gated_delta_layer(qwasar_session *s, qw_cmd c,
 
     /* Output norm is per value head and gated by the family's activation of
      * z: silu for the 27B, sigmoid for Flash-Next (output_gate_type). */
+    const qw_ref gdn_norm_h = qw_twin(s, s->gdn_norm_h, rows);
     if (cfg->gdn_gate_sigmoid)
-        qw_op_rms_norm_gated_sigmoid(c, qw_ref_at(s->gdn_norm, 0), qw_ref_at(s->gdn_y, 0),
-                                     qw_tensor_ref(L->gdn_norm), qw_ref_at(s->z, 0),
-                                     dv, rows * hv, cfg->rms_norm_eps, 1.0f);
+        qw_op_rms_norm_gated_sigmoid_h(c, qw_ref_at(s->gdn_norm, 0), gdn_norm_h, qw_ref_at(s->gdn_y, 0),
+                                       qw_tensor_ref(L->gdn_norm), qw_ref_at(s->z, 0),
+                                       dv, rows * hv, cfg->rms_norm_eps, 1.0f);
     else
-        qw_op_rms_norm_gated(c, qw_ref_at(s->gdn_norm, 0), qw_ref_at(s->gdn_y, 0),
-                             qw_tensor_ref(L->gdn_norm), qw_ref_at(s->z, 0),
-                             dv, rows * hv, cfg->rms_norm_eps, 1.0f);
+        qw_op_rms_norm_gated_h(c, qw_ref_at(s->gdn_norm, 0), gdn_norm_h, qw_ref_at(s->gdn_y, 0),
+                               qw_tensor_ref(L->gdn_norm), qw_ref_at(s->z, 0),
+                               dv, rows * hv, cfg->rms_norm_eps, 1.0f);
 
-    qw_encode_qlinear(c, &L->out_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->gdn_norm, 0), rows);
+    qw_encode_qlinear_h(c, &L->out_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->gdn_norm, 0),
+                        gdn_norm_h, rows);
     qw_cmd_mark(c, "delta: out norm, out_proj");
 }
 
@@ -656,7 +686,8 @@ static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
     const int32_t hd = cfg->head_dim;
     const size_t kv_stride = (size_t)cfg->num_key_value_heads * s->max_ctx * hd;
 
-    qw_encode_qlinear_many(c, qw_ref_at(s->hn, 0), rows, 3,
+    qw_encode_qlinear_many_h(c, qw_ref_at(s->hn, 0),
+        s->hn_half ? qw_twin(s, s->hn_h, rows) : qw_ref_at(NULL, 0), rows, 3,
         (const qw_qlinear *const[]){ &L->q_proj, &L->k_proj, &L->v_proj },
         (const qw_ref[]){ qw_ref_at(s->qg, 0), qw_ref_at(s->k, 0), qw_ref_at(s->v, 0) });
     qw_cmd_mark(c, "attn: q, k, v projections");
@@ -693,10 +724,12 @@ static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
     qw_cmd_mark(c, "attn: attention");
 
     /* The output gate is what makes this "gated attention". */
-    qw_op_mul_sigmoid(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->gate, 0),
-                      rows * sh->q_dim);
+    const qw_ref attn_out_h = qw_twin(s, s->attn_out_h, rows);
+    qw_op_mul_sigmoid_h(c, qw_ref_at(s->attn_out, 0), attn_out_h, qw_ref_at(s->gate, 0),
+                        rows * sh->q_dim);
 
-    qw_encode_qlinear(c, &L->o_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->attn_out, 0), rows);
+    qw_encode_qlinear_h(c, &L->o_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->attn_out, 0),
+                        attn_out_h, rows);
     qw_cmd_mark(c, "attn: gate, o_proj");
 }
 
@@ -897,9 +930,11 @@ static void qw_encode_forward(qwasar_session *s, qw_cmd c, int32_t rows, bool wa
     for (int32_t i = 0; i < cfg->num_hidden_layers; i++) {
         const qw_layer *L = qwasar_engine_layer(e, i);
 
-        qw_op_rms_norm(c, qw_ref_at(s->hn, 0), qw_ref_at(s->h, 0),
-                       qw_tensor_ref(L->input_layernorm),
-                       cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
+        const qw_ref hn_h = qw_twin(s, s->hn_h, rows);
+        qw_op_rms_norm_h(c, qw_ref_at(s->hn, 0), hn_h, qw_ref_at(s->h, 0),
+                         qw_tensor_ref(L->input_layernorm),
+                         cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
+        s->hn_half = hn_h.buf != NULL;
         qw_cmd_mark(c, "norms, residual");
 
         if (L->is_linear_attn) qw_encode_gated_delta_layer(s, c, L, s->kind_index[i], rows);
@@ -908,18 +943,20 @@ static void qw_encode_forward(qwasar_session *s, qw_cmd c, int32_t rows, bool wa
         qw_op_add_inplace(c, qw_ref_at(s->h, 0), qw_ref_at(s->hn2, 0),
                           rows * cfg->hidden_size);
 
-        qw_op_rms_norm(c, qw_ref_at(s->hn, 0), qw_ref_at(s->h, 0),
-                       qw_tensor_ref(L->post_attention_layernorm),
-                       cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
+        qw_op_rms_norm_h(c, qw_ref_at(s->hn, 0), hn_h, qw_ref_at(s->h, 0),
+                         qw_tensor_ref(L->post_attention_layernorm),
+                         cfg->hidden_size, rows, cfg->rms_norm_eps, 1.0f);
         qw_cmd_mark(c, "norms, residual");
-        qw_encode_qlinear_many(c, qw_ref_at(s->hn, 0), rows, 2,
+        qw_encode_qlinear_many_h(c, qw_ref_at(s->hn, 0), hn_h, rows, 2,
             (const qw_qlinear *const[]){ &L->gate_proj, &L->up_proj },
             (const qw_ref[]){ qw_ref_at(s->mlp_gate, 0), qw_ref_at(s->mlp_up, 0) });
         qw_cmd_mark(c, "mlp: gate, up");
-        qw_op_swiglu(c, qw_ref_at(s->mlp_act, 0), qw_ref_at(s->mlp_gate, 0),
-                     qw_ref_at(s->mlp_up, 0), rows * cfg->intermediate_size);
+        const qw_ref mlp_act_h = qw_twin(s, s->mlp_act_h, rows);
+        qw_op_swiglu_h(c, qw_ref_at(s->mlp_act, 0), mlp_act_h, qw_ref_at(s->mlp_gate, 0),
+                       qw_ref_at(s->mlp_up, 0), rows * cfg->intermediate_size);
         qw_cmd_mark(c, "mlp: swiglu");
-        qw_encode_qlinear(c, &L->down_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->mlp_act, 0), rows);
+        qw_encode_qlinear_h(c, &L->down_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->mlp_act, 0),
+                            mlp_act_h, rows);
         qw_cmd_mark(c, "mlp: down");
 
         qw_op_add_inplace(c, qw_ref_at(s->h, 0), qw_ref_at(s->hn2, 0),
@@ -931,6 +968,8 @@ static void qw_encode_forward(qwasar_session *s, qw_cmd c, int32_t rows, bool wa
                                  qw_off(s->h, (size_t)(rows - 1) * cfg->hidden_size),
                                  1, cfg->hidden_size, 0, cfg->hidden_size);
     }
+    /* hn is written next by norms that leave its twin behind. */
+    s->hn_half = false;
 
     /* The draft head reads this same normalised hidden state, so the norm runs
      * on every chunk when a head is attached rather than only on the one that

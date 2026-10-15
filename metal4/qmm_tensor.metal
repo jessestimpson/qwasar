@@ -143,12 +143,15 @@ kernel void qw_tmm_q4_dequant(
 
 /* ---- pipe ----------------------------------------------------------------- */
 
-template <uint G>
+/* X is x's element type: float as the engine's activations are, or half
+ * where they arrive already rounded -- the same rounding pipe applies to
+ * float x as it stages it, so the two give bit-identical y. */
+template <uint G, typename X = float>
 kernel void qw_tmm_q4_pipe(
     device const uint   *w      [[buffer(0)]],
     device const ushort *scales [[buffer(1)]],
     device const ushort *biases [[buffer(2)]],
-    device       float  *x      [[buffer(3)]],
+    device       X      *x      [[buffer(3)]],
     device       float  *y      [[buffer(4)]],
     constant qw_tmm_args &a     [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -184,7 +187,8 @@ kernel void qw_tmm_q4_pipe(
      * consecutive words of a weight row and consecutive float4s of an x row,
      * so both reads coalesce; a word never spans two groups (8 divides G).
      * Steps past K load zeros. */
-    struct regs { uint w[NW]; ushort s[NW], b[NW]; float4 x[NX]; };
+    using X4 = vec<X, 4>;
+    struct regs { uint w[NW]; ushort s[NW], b[NW]; X4 x[NX]; };
     auto load = [&](thread regs &r, uint k0) {
 #pragma unroll
         for (uint i = 0; i < NW; ++i) {
@@ -199,8 +203,8 @@ kernel void qw_tmm_q4_pipe(
         for (uint i = 0; i < NX; ++i) {
             const uint idx = tid + i * T;
             const uint gm = row0 + idx / (QW_TMP_BK / 4), kq = idx % (QW_TMP_BK / 4);
-            r.x[i] = gm < a.rows && k0 < a.k ? *(device const float4 *)(x + (ulong)gm * a.k + k0 + kq * 4)
-                                             : float4(0.0f);
+            r.x[i] = gm < a.rows && k0 < a.k ? *(device const X4 *)(x + (ulong)gm * a.k + k0 + kq * 4)
+                                             : X4(0);
         }
     };
     auto stage = [&](thread const regs &r, threadgroup half *ws, threadgroup half *xs) {
@@ -481,3 +485,19 @@ QW_TMM_INSTANCE(int4, 32)
 QW_TMM_INSTANCE(int4, 64)
 QW_TMM_INSTANCE(pipe, 32)
 QW_TMM_INSTANCE(pipe, 64)
+template [[host_name("qw_tmm_q4_pipeh_g32")]] kernel void qw_tmm_q4_pipe<32, half>(
+    device const uint *, device const ushort *, device const ushort *,
+    device half *, device float *, constant qw_tmm_args &, uint2, uint);
+template [[host_name("qw_tmm_q4_pipeh_g64")]] kernel void qw_tmm_q4_pipe<64, half>(
+    device const uint *, device const ushort *, device const ushort *,
+    device half *, device float *, constant qw_tmm_args &, uint2, uint);
+
+/* fp32 -> fp16, four at a time: activations rounded once for every matmul
+ * that reads them. */
+kernel void qw_f32_to_f16(device const float4 *src [[buffer(0)]],
+                          device half4 *dst        [[buffer(1)]],
+                          constant uint &n4        [[buffer(2)]],
+                          uint i [[thread_position_in_grid]])
+{
+    if (i < n4) dst[i] = half4(src[i]);
+}

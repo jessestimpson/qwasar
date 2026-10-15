@@ -1,6 +1,9 @@
 /* Elementwise activations. */
 
-struct qw_binary_args { uint n; };
+struct qw_binary_args {
+    uint n;
+    uint half_out;   /* swiglu, mul_sigmoid: also write y as half, for a prefill matmul */
+};
 
 /* SwiGLU: silu(gate) * up, evaluated in fp32 regardless of storage dtype. */
 kernel void qw_swiglu(
@@ -8,10 +11,13 @@ kernel void qw_swiglu(
     device const float    *up   [[buffer(1)]],
     device       float    *y    [[buffer(2)]],
     constant qw_binary_args &a  [[buffer(3)]],
+    device       half     *yh   [[buffer(4)]],   /* if a.half_out */
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= a.n) return;
-    y[gid] = qw_silu(gate[gid]) * up[gid];
+    const float v = qw_silu(gate[gid]) * up[gid];
+    y[gid] = v;
+    if (a.half_out) yh[gid] = half(v);
 }
 
 /* Residual add: y += x. */
@@ -30,10 +36,13 @@ kernel void qw_mul_sigmoid(
     device       float    *y    [[buffer(0)]],
     device const float    *gate [[buffer(1)]],
     constant qw_binary_args &a  [[buffer(2)]],
+    device       half     *yh   [[buffer(3)]],   /* if a.half_out */
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= a.n) return;
-    y[gid] *= qw_sigmoid(gate[gid]);
+    const float v = y[gid] * qw_sigmoid(gate[gid]);
+    y[gid] = v;
+    if (a.half_out) yh[gid] = half(v);
 }
 
 struct qw_split_args { uint rows; uint heads; uint dim; };
