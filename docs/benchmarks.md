@@ -24,6 +24,7 @@ The tools, all under `tools/bench/` (`make bench` builds them):
 | `ttftbench`, `mlx_ttft.py` | time to first token and decode, qwasar and mlx-vlm, same token ids |
 | `fabench`, `attnbench` | prefill and decode attention alone, by depth |
 | `gmmbench`, `qsabench` | Flash-Next's grouped experts and decode sparse attention alone |
+| `ceilbench` | the matrix units' rate by operand type (half, int8, 4-bit), burst and sustained |
 | `tempmon` | SoC temperatures |
 
 ## M5 Max

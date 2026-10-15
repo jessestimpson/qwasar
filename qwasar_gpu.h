@@ -118,6 +118,11 @@ void qw_op_qmat_q4_xh(qw_cmd c, qw_ref y, qw_ref x, qw_ref xh,
  * "pipe"): where they do, a half twin of their input is worth writing. */
 bool qw_tmm_pipe_default(void);
 
+/* Any tensor-op kernel by name, its buffers at 0..nbufs-1 and args after:
+ * for the bench tools, which try kernels the engine does not call. */
+bool qw_op_tmm_raw(qw_cmd c, const char *name, const qw_ref *bufs, int nbufs,
+                   const void *args, size_t argn, uint32_t gx, uint32_t gy, uint32_t threads);
+
 /* Several one-token matvecs sharing their input x [1, k] and group size, in
  * one dispatch (at most 4; k >= 2048, else false and nothing encoded). */
 typedef struct { qw_ref y, w, scales, biases; int32_t n; } qw_qmv_part;

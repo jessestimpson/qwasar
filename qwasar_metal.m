@@ -669,7 +669,22 @@ static id<MTLLibrary> qw_tmm_library(void) {
     return g_tmm_library;
 }
 
+static id<MTLComputePipelineState> qw_tmm_pipeline(NSString *name);
+
 bool qw_tmm_available(void) { return qw_tmm_library() != nil; }
+
+bool qw_op_tmm_raw(qw_cmd c, const char *name, const qw_ref *bufs, int nbufs,
+                   const void *args, size_t argn, uint32_t gx, uint32_t gy, uint32_t threads) {
+    if (!c || !c->enc) return false;
+    id<MTLComputePipelineState> ps = qw_tmm_pipeline([NSString stringWithUTF8String:name]);
+    if (!ps) return false;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c->enc;
+    [enc setComputePipelineState:ps];
+    for (int i = 0; i < nbufs; i++) qw_set(enc, bufs[i], (NSUInteger)i);
+    [enc setBytes:args length:argn atIndex:(NSUInteger)nbufs];
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    return true;
+}
 
 /* An M5 or later: Apple10 is the first family whose GPU cores carry matrix
  * units, and where kernels built around them win.  On an M5 Max it reports

@@ -167,6 +167,25 @@ prefill, reorder what is left by joules, not cycles:
   than the ~1% their time suggested, since each round trip is energy;
 - whether int8 or fp8 tensor ops (the MPP header lists both) do a FLOP for
   less energy than half -- a microbench at sustained power, not cool.
+  *Measured (2026-10-15), and for these weights it does not pay.*
+  `tools/bench/ceilbench`, gate_proj's shape, both operands read by the op
+  from device memory, 60 s, first 5 s / last 30 s: half x half 50 / 42.5
+  TFLOP/s, half x uint4 58 / 50.5, uint8 x uint4 77 / 64.7 TOP/s, int8 x
+  int8 86 / 72.5 (int8 x uint4 does not compile). So the units would do
+  W4A8 1.5x faster than half at the power limit, and ~2x pipe's ~31.
+  Built and tested (x quantised per row and group of 64, Q8_0's scheme,
+  offset by 128 for the unsigned operand, each weight row's nibble sum per
+  group precomputed so the offset cancels in exact integers; correct to
+  4e-8 against its own quantisation, ~1% rel l2 against float x on random
+  data): 7.4 TFLOP/s, then 13.7 with each thread's columns and rows loaded
+  once a group (their layout probed, and checked in the kernel), 16.6 with
+  four groups' scales a vector load. The op loop alone, the products only
+  summed, runs 47-49; with its bias term moved out to a matmul of its own,
+  36. MLX's weights have a scale and bias every 64 inputs, so an int32
+  product must be rescaled in float every 64 MACs, and that ALU work costs
+  what the units save -- pipe pays the same per weight, but inside the op's
+  K loop, not on its outputs. The units' 65 want per-channel scales: a
+  re-quantised model, a format of its own. Removed; ceilbench kept.
 Measure each at sustained power -- the late chunks of a long prefill, or
 after a few minutes of load -- since a cool A/B shows only the burst.
 

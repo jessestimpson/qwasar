@@ -61,3 +61,4 @@ app/vendor/highlight.js/highlight.bundle.js
 tools/venv/
 tests/fixtures/flashnext-tiny/
 tests/fixtures/flashnext-tiny-deq/
+tools/bench/ceilbench

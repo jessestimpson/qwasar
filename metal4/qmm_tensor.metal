@@ -501,3 +501,51 @@ kernel void qw_f32_to_f16(device const float4 *src [[buffer(0)]],
 {
     if (i < n4) dst[i] = half4(src[i]);
 }
+
+/* ---- ceiling (bench only): one dense tile loop per operand type ---------- *
+ * tools/bench/ceilbench: how fast the matrix units multiply each type pair
+ * with the op reading both operands from device memory, nothing staged and
+ * nothing to unpack -- the same method for every type, so the comparison is
+ * the units', not a kernel's.  A [M][K], B [N][K] (4-bit: nibbles, a byte
+ * handle), C [M][N]. */
+template <typename LT, typename RT, typename DT>
+kernel void qw_ceil_mm(
+    device LT    *a  [[buffer(0)]],
+    device uchar *b  [[buffer(1)]],
+    device DT    *c  [[buffer(2)]],
+    constant uint3 &mnk [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    const int M = mnk.x, N = mnk.y, K = mnk.z;
+    tensor<device LT, dextents<int32_t, 2>, tensor_inline> A(a, dextents<int32_t, 2>(K, M));
+    /* A 4-bit format's handle is the byte pointer itself. */
+    auto B = [&]() {
+        if constexpr (is_numeric_format_v<RT>)
+            return tensor<device RT, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(K, N));
+        else
+            return tensor<device RT, dextents<int32_t, 2>, tensor_inline>((device RT *)b, dextents<int32_t, 2>(K, N));
+    }();
+    tensor<device DT, dextents<int32_t, 2>, tensor_inline> C(c, dextents<int32_t, 2>(N, M));
+    constexpr auto desc = matmul2d_descriptor(64, 128, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    const int row0 = tgid.y * 64, col0 = tgid.x * 128;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(A.slice(0, 0)), decltype(B.slice(0, 0)), DT>();
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = DT(0);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        auto as = A.slice(k0, row0);
+        auto bs = B.slice(k0, col0);
+        op.run(as, bs, acc);
+    }
+    auto cs = C.slice(col0, row0);
+    acc.store(cs);
+}
+#define QW_CEIL(name, LT, RT, DT) \
+    template [[host_name(name)]] kernel void qw_ceil_mm<LT, RT, DT>( \
+        device LT *, device uchar *, device DT *, constant uint3 &, uint2);
+QW_CEIL("qw_ceil_hh", half, half, float)
+QW_CEIL("qw_ceil_i8i8", int8_t, int8_t, int32_t)
+QW_CEIL("qw_ceil_u8u4", uint8_t, uint4b_format, int32_t)
+QW_CEIL("qw_ceil_hu4", half, uint4b_format, float)
