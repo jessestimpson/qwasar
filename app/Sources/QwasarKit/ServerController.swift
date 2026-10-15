@@ -48,20 +48,25 @@ public final class ServerController {
     private var afterExit: [() -> Void] = []
     private var timer: Timer?
 
-    public let logURL: URL = {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Qwasar Server", isDirectory: true)
-        return dir.appendingPathComponent("server.log")
-    }()
+    public let logURL: URL
+
+    /// A transient controller -- the gate's -- keeps its port in memory and
+    /// its log where it was told: it must not move the app's server to a
+    /// port the user never chose, nor write over the log the app keeps.
+    private let transient: Bool
+    private var transientPort: Int?
 
     public var isRunning: Bool { process != nil }
 
     public var port: Int {
         get {
-            let p = UserDefaults.standard.integer(forKey: "port")
+            let p = transient ? (transientPort ?? 0) : UserDefaults.standard.integer(forKey: "port")
             return (1...65535).contains(p) ? p : Self.defaultPort
         }
-        set { UserDefaults.standard.set(newValue, forKey: "port") }
+        set {
+            if transient { transientPort = newValue }
+            else { UserDefaults.standard.set(newValue, forKey: "port") }
+        }
     }
 
     /// Overrides for what the server would derive from the model and the
@@ -125,7 +130,14 @@ public final class ServerController {
 
     // MARK: lifecycle
 
-    public init() {
+    /// The app's controller: its port is the user's setting, its log in
+    /// ~/Library/Logs/Qwasar Server.  With `transientIn`, neither: the port
+    /// is this controller's alone and the log goes in that directory.
+    public init(transientIn dir: URL? = nil) {
+        transient = dir != nil
+        logURL = (dir ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Qwasar Server", isDirectory: true))
+            .appendingPathComponent("server.log")
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }

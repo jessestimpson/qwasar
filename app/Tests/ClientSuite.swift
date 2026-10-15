@@ -127,6 +127,30 @@ enum ClientSuite {
         f += TestMain.check(ModelFamily(modelID: "qwen3.5-9b") == .nineB,
                             "the server's id for the 9B maps back to it")
         f += TestMain.check(ModelFamily.allCases.first == .nineB, "the Model menu lists smallest first")
+        // The gate's controller is transient: its port stays in memory and its
+        // log in its own directory, so a gate run leaves the app's port setting
+        // and server log alone.  The app's controller still keeps its port.
+        // (This binary's defaults domain is its own, not the app's.)
+        f += MainActor.assumeIsolated { () -> Int in
+            var f = 0
+            let d = UserDefaults.standard
+            let saved = d.object(forKey: "port")
+            d.set(4321, forKey: "port")
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("qwasar-test-\(UUID().uuidString)")
+            let gate = ServerController(transientIn: tmp)
+            gate.port = 18301
+            f += TestMain.check(gate.port == 18301, "a transient controller keeps the port it is given")
+            f += TestMain.check(d.integer(forKey: "port") == 4321, "a transient controller's port leaves the setting alone")
+            f += TestMain.check(gate.logURL.path.hasPrefix(tmp.path), "a transient controller logs where it was told")
+            let app = ServerController()
+            f += TestMain.check(app.port == 4321, "the app's controller reads the port setting")
+            app.port = 23456
+            f += TestMain.check(d.integer(forKey: "port") == 23456, "the app's controller keeps a port it is given")
+            f += TestMain.check(app.logURL.path.hasSuffix("Library/Logs/Qwasar Server/server.log"),
+                                "the app's controller logs where the app keeps its log")
+            if let saved { d.set(saved, forKey: "port") } else { d.removeObject(forKey: "port") }
+            return f
+        }
         return f
     }
 }

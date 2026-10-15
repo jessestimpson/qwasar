@@ -34,9 +34,12 @@ enum Gate {
         if let serverURL, let u = URL(string: serverURL) {
             base = u
         } else {
-            let c = ServerController()
+            /* Transient: the gate's port and log are its own, so running it
+             * leaves the app's port setting and server log as they were. */
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("qwasar-gate-\(UUID().uuidString)")
+            let c = ServerController(transientIn: tmp)
             c.port = 18200 + Int.random(in: 0..<200)
-            c.stateDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwasar-gate-\(UUID().uuidString)")
+            c.stateDir = tmp.appendingPathComponent("state", isDirectory: true)
             print("\n-- the helper (qwasar-server, from the bundle)")
             print("  port \(c.port), state \(c.stateDir!.path)")
             c.start(model: model!)
