@@ -1261,10 +1261,11 @@ void qw_op_embed_q4(qw_cmd c, qw_ref y, qw_ref tokens,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-typedef struct { uint32_t rows, heads, head_dim, rotary_dim; } qw_rope_args;
+typedef struct { uint32_t rows, heads, head_dim, rotary_dim; float mscale; } qw_rope_args;
 
 void qw_op_rope_partial(qw_cmd c, qw_ref x, qw_ref pos, qw_ref axis, qw_ref inv_freq,
-                        int32_t rows, int32_t heads, int32_t head_dim, int32_t rotary_dim) {
+                        int32_t rows, int32_t heads, int32_t head_dim, int32_t rotary_dim,
+                        float mscale) {
     if (!c || !c->enc) return;
     id<MTLComputePipelineState> ps = qw_pipeline(@"qw_rope_partial");
     if (!ps) return;
@@ -1276,7 +1277,7 @@ void qw_op_rope_partial(qw_cmd c, qw_ref x, qw_ref pos, qw_ref axis, qw_ref inv_
     qw_set(enc, axis, 2);
     qw_set(enc, inv_freq, 3);
     qw_rope_args args = { (uint32_t)rows, (uint32_t)heads,
-                          (uint32_t)head_dim, (uint32_t)rotary_dim };
+                          (uint32_t)head_dim, (uint32_t)rotary_dim, mscale };
     [enc setBytes:&args length:sizeof args atIndex:4];
     [enc dispatchThreads:MTLSizeMake((NSUInteger)(rotary_dim / 2),
                                      (NSUInteger)(rows * heads), 1)

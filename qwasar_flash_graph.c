@@ -565,7 +565,7 @@ static void encode_qsa_layer(qwasar_session *s, qw_cmd c, const qw_layer *L, int
                    hd, rows * cfg->num_attention_heads, cfg->rms_norm_eps, 1.0f);
     qw_op_rope_partial(c, qw_ref_at(s->k, 0), qw_ref_at(s->positions, 0),
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim, 1.0f);
     /* The blocks this chunk completes, their keys stored for scoring from
      * now on (qw_op_qsa_pool) -- below the budget too, so they are all there
      * when the context passes it. */
@@ -583,7 +583,7 @@ static void encode_qsa_layer(qwasar_session *s, qw_cmd c, const qw_layer *L, int
     qw_cmd_parallel(c, true);
     qw_op_rope_partial(c, qw_ref_at(s->q, 0), qw_ref_at(s->positions, 0),
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim, 1.0f);
     const bool host = s->kv_gpu_tokens > 0;     /* the CPU writes the cache: encode_qsa_host */
     if (!host)
         qw_op_kv_write(c, qw_ref_at(s->kcache, kv_stride * fi * sizeof(uint16_t)),
@@ -593,7 +593,7 @@ static void encode_qsa_layer(qwasar_session *s, qw_cmd c, const qw_layer *L, int
     if (!dense)
         qw_op_rope_partial(c, iq, qw_ref_at(s->positions, 0),
                            qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                           rows, nq, d, cfg->rotary_dim);
+                           rows, nq, d, cfg->rotary_dim, 1.0f);
     qw_cmd_parallel(c, false);
 
     if (host) { encode_qsa_host(s, c, L, fi, rows, dense, iq, ipool); return; }

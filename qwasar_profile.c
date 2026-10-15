@@ -129,6 +129,22 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, double rese
                                  * (uint64_t)qj_int_or(&d, text, "head_dim", 0) * 4;
     p->max_ctx = (int32_t)qj_int_or(&d, text, "max_position_embeddings", 262144);
     if (p->max_ctx <= 0) p->max_ctx = 262144;
+    p->native_ctx = p->max_ctx;
+    /* YaRN widens the window to factor x the trained one (qw_load_config's
+     * rule); the trained one stays the default, because past it the model
+     * is extrapolating and the cache is the machine's to spend. */
+    const qj_node *rs = qj_get(&d, text, "rope_scaling");
+    if (!rs || rs->type != QJ_OBJECT) rs = qj_get(&d, text, "rope_parameters");
+    char rope_type[16] = "";
+    if (!qj_str_copy(&d, rs, "rope_type", rope_type, sizeof rope_type))
+        qj_str_copy(&d, rs, "type", rope_type, sizeof rope_type);
+    if (!strcmp(rope_type, "yarn")) {
+        const double factor = qj_num_or(&d, rs, "factor", 1.0);
+        const int64_t original = qj_int_or(&d, rs, "original_max_position_embeddings", p->max_ctx);
+        if (original > 0 && original < p->native_ctx) p->native_ctx = (int32_t)original;
+        const double window = factor * (double)original;
+        if (window > p->max_ctx) p->max_ctx = window > 2147483647.0 ? 2147483647 : (int32_t)window;
+    }
     qj_free(&d);
 
     /* Per token: the KV cache -- full-attention layers x KV heads x head dim
@@ -218,13 +234,23 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, double rese
     /* Context first, then live sessions -- and another live session only
      * where it still leaves the model's whole window. */
     int live = 1;
-    int32_t ctx = context_fitting(for_sessions, 1, p->fixed, p->max_ctx, p->kv_per_token);
+    int32_t ctx = context_fitting(for_sessions, 1, p->fixed, p->native_ctx, p->kv_per_token);
     while (live < 4) {
-        const int32_t c = context_fitting(for_sessions, live + 1, p->fixed, p->max_ctx, p->kv_per_token);
-        if (c >= p->max_ctx) { live++; ctx = c; } else break;
+        const int32_t c = context_fitting(for_sessions, live + 1, p->fixed, p->native_ctx, p->kv_per_token);
+        if (c >= p->native_ctx) { live++; ctx = c; } else break;
     }
     if (ctx < 4096) ctx = 4096;
     p->ctx = ctx;
     p->live = live;
     return true;
+}
+
+/* Live sessions that fit when each holds `ctx` -- for a context chosen over
+ * the profile's, which sized its live set for its own.  At least one. */
+int qw_profile_live_for(const qw_profile *p, int32_t ctx) {
+    const double for_sessions = (double)p->working_set * p->reserve - (double)p->weights;
+    const double each = (double)p->fixed + (double)ctx * (double)p->kv_per_token;
+    int live = each > 0 ? (int)(for_sessions / each) : 1;
+    if (live > 4) live = 4;
+    return live < 1 ? 1 : live;
 }

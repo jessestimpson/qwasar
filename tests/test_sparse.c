@@ -404,7 +404,7 @@ static void test_qsa(qwasar_engine *e) {
             }
             qw_cpu_rms_norm(kn, pooled, kw, d, 1, cfg->rms_norm_eps, 1.0f);
             int32_t bp[3] = { b * ratio, b * ratio, b * ratio };
-            qw_cpu_rope_partial(kn, bp, axis, inv_freq, 1, 1, d, rd);
+            qw_cpu_rope_partial(kn, bp, axis, inv_freq, 1, 1, d, rd, 1.0f);
             float s = 0.0f;
             for (int32_t h = 0; h < nq; h++) {
                 float dot = 0.0f;

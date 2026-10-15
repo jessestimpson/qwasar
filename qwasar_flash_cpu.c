@@ -362,7 +362,7 @@ static void qsa_select(qw_flash_ref *r, const qw_layer *L, ref_layer *l,
     for (int32_t h = 0; h < nq; h++)
         rms(qn + (size_t)h * d, q + (size_t)h * d, L->indexer.q_norm, d, c->rms_norm_eps);
     int32_t p3[3] = { pos, pos, pos };
-    qw_cpu_rope_partial(qn, p3, r->axis, r->inv_freq, 1, nq, d, rd);
+    qw_cpu_rope_partial(qn, p3, r->axis, r->inv_freq, 1, nq, d, rd, 1.0f);
 
     const int32_t visible = pos + 1;
     const int32_t n_blocks = visible / ratio;
@@ -384,7 +384,7 @@ static void qsa_select(qw_flash_ref *r, const qw_layer *L, ref_layer *l,
             for (int32_t i = 0; i < d; i++) pooled[i] /= (float)ratio;
             rms(kn, pooled, L->indexer.k_norm, d, c->rms_norm_eps);
             int32_t bp[3] = { bidx * ratio, bidx * ratio, bidx * ratio };
-            qw_cpu_rope_partial(kn, bp, r->axis, r->inv_freq, 1, 1, d, rd);
+            qw_cpu_rope_partial(kn, bp, r->axis, r->inv_freq, 1, 1, d, rd, 1.0f);
             float sc = 0.0f;
             for (int32_t h = 0; h < nq; h++) {
                 float dot = 0.0f;
@@ -446,8 +446,8 @@ static void qsa_step(qw_flash_ref *r, const qw_layer *L, ref_layer *l,
     for (int32_t h = 0; h < KVH; h++)
         rms(kn + (size_t)h * D, k + (size_t)h * D, L->k_norm, D, c->rms_norm_eps);
     int32_t p3[3] = { pos, pos, pos };
-    qw_cpu_rope_partial(q,  p3, r->axis, r->inv_freq, 1, H,   D, c->rotary_dim);
-    qw_cpu_rope_partial(kn, p3, r->axis, r->inv_freq, 1, KVH, D, c->rotary_dim);
+    qw_cpu_rope_partial(q,  p3, r->axis, r->inv_freq, 1, H,   D, c->rotary_dim, 1.0f);
+    qw_cpu_rope_partial(kn, p3, r->axis, r->inv_freq, 1, KVH, D, c->rotary_dim, 1.0f);
     memcpy(l->kc + (size_t)pos * sh->kv_dim, kn, (size_t)sh->kv_dim * sizeof(float));
     memcpy(l->vc + (size_t)pos * sh->kv_dim, v,  (size_t)sh->kv_dim * sizeof(float));
 

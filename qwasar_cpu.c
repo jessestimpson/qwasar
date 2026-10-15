@@ -301,16 +301,46 @@ void qw_rope_tables(uint8_t *axis, float *inv_freq, int32_t rotary_dim,
     }
 }
 
+/* YaRN (Peng et al. 2023), as transformers' _compute_yarn_parameters has it:
+ * frequencies that turn more than beta_fast times over the trained window
+ * keep their spacing, those under beta_slow are divided by the factor, and a
+ * linear ramp blends the band between.  The rotated dims are then scaled by
+ * qw_yarn_mscale -- on both q and k, so the logits by its square. */
+float qw_yarn_mscale(float factor) {
+    return factor <= 1.0f ? 1.0f : 0.1f * logf(factor) + 1.0f;
+}
+
+static double qw_yarn_dim(double rotations, int32_t dim, double theta, int32_t original) {
+    return dim * log(original / (rotations * 2.0 * M_PI)) / (2.0 * log(theta));
+}
+
+void qw_rope_yarn(float *inv_freq, int32_t rotary_dim, float theta, float factor,
+                  int32_t original, float beta_fast, float beta_slow) {
+    const int32_t half = rotary_dim / 2;
+    double lo = floor(qw_yarn_dim(beta_fast, rotary_dim, theta, original));
+    double hi = ceil(qw_yarn_dim(beta_slow, rotary_dim, theta, original));
+    if (lo < 0) lo = 0;
+    if (hi > rotary_dim - 1) hi = rotary_dim - 1;
+    if (lo == hi) hi += 0.001;
+    for (int32_t j = 0; j < half; j++) {
+        double ramp = (j - lo) / (hi - lo);
+        ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
+        /* ramp 0: extrapolate (keep); ramp 1: interpolate (divide). */
+        const double f = inv_freq[j];
+        inv_freq[j] = (float)(f / factor * ramp + f * (1.0 - ramp));
+    }
+}
+
 void qw_cpu_rope_partial(float *x, const int32_t *pos, const uint8_t *axis,
                          const float *inv_freq, int32_t rows, int32_t heads,
-                         int32_t head_dim, int32_t rotary_dim) {
+                         int32_t head_dim, int32_t rotary_dim, float mscale) {
     const int32_t half = rotary_dim / 2;
     for (int32_t r = 0; r < rows; r++)
         for (int32_t h = 0; h < heads; h++) {
             float *xv = x + ((size_t)r * heads + h) * head_dim;
             for (int32_t j = 0; j < half; j++) {
                 float angle = (float)pos[(size_t)axis[j] * rows + r] * inv_freq[j];
-                float c = cosf(angle), s = sinf(angle);
+                float c = cosf(angle) * mscale, s = sinf(angle) * mscale;
                 float x0 = xv[j], x1 = xv[j + half];
                 xv[j]        = x0 * c - x1 * s;
                 xv[j + half] = x1 * c + x0 * s;

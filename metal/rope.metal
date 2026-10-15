@@ -15,13 +15,15 @@
  * arrive, and images are exactly when the axes diverge.
  *
  * Rotation is half-split (rotate_half), not the traditional even/odd pairing:
- * dim i pairs with dim i + rotary_dim/2. */
+ * dim i pairs with dim i + rotary_dim/2.  Under YaRN the rotated dims are also
+ * scaled by mscale, as the reference scales its cos and sin tables. */
 
 struct qw_rope_args {
     uint rows;
     uint heads;
     uint head_dim;
     uint rotary_dim;   /* number of leading dims that rotate */
+    float mscale;      /* YaRN's scale on the rotated dims; 1 without it */
 };
 
 kernel void qw_rope_partial(
@@ -42,8 +44,8 @@ kernel void qw_rope_partial(
     device float *xv = x + (ulong)rh * a.head_dim;
 
     const float angle = (float)pos[(ulong)axis[j] * a.rows + row] * inv_freq[j];
-    const float c = cos(angle);
-    const float s = sin(angle);
+    const float c = cos(angle) * a.mscale;
+    const float s = sin(angle) * a.mscale;
 
     const float x0 = xv[j];
     const float x1 = xv[j + nfreq];

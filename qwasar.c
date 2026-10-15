@@ -850,6 +850,48 @@ static bool qw_load_config(qwasar_engine *e, char *err, size_t errcap) {
         c->mrope_section[i] = v ? (int32_t)v->u.num : 0;
     }
 
+    /* YaRN, as Qwen's model cards add it: rope_type "yarn" with a factor and
+     * the trained window, in rope_parameters or the older rope_scaling.  The
+     * window is factor x trained whether or not max_position_embeddings was
+     * raised to match -- the cards leave it alone. */
+    c->rope_mscale = 1.0f;
+    const qj_node *rs = qj_get(&d, tc, "rope_scaling");
+    if (!rs || rs->type != QJ_OBJECT) rs = rp;
+    char rope_type[16] = "";
+    if (!qj_str_copy(&d, rs, "rope_type", rope_type, sizeof rope_type))
+        qj_str_copy(&d, rs, "type", rope_type, sizeof rope_type);
+    if (!strcmp(rope_type, "yarn")) {
+        c->rope_yarn          = true;
+        c->rope_yarn_factor   = (float)qj_num_or(&d, rs, "factor", 1.0);
+        c->rope_yarn_original = (int32_t)qj_int_or(&d, rs, "original_max_position_embeddings",
+                                                   c->max_position_embeddings);
+        c->rope_yarn_beta_fast = (float)qj_num_or(&d, rs, "beta_fast", 32.0);
+        c->rope_yarn_beta_slow = (float)qj_num_or(&d, rs, "beta_slow", 1.0);
+        c->rope_mscale = (float)qj_num_or(&d, rs, "attention_factor",
+                                          qw_yarn_mscale(c->rope_yarn_factor));
+        if (c->rope_yarn_factor < 1.0f || c->rope_yarn_original <= 0) {
+            qw_errf(err, errcap, "rope_scaling: yarn needs factor >= 1 and "
+                                 "original_max_position_embeddings, got %g and %d",
+                    (double)c->rope_yarn_factor, c->rope_yarn_original);
+            qj_free(&d);
+            return false;
+        }
+        const double window = (double)c->rope_yarn_factor * c->rope_yarn_original;
+        if (window > c->max_position_embeddings)
+            c->max_position_embeddings = window > INT32_MAX ? INT32_MAX : (int32_t)window;
+        /* Flash-Next's indexer pools rotated keys with its own RoPE, and that
+         * path has not been taught the scaling. */
+        if (c->family == QW_FAMILY_QWEN4_EXP) {
+            qw_errf(err, errcap, "rope_scaling: yarn is not implemented for qwen4_exp");
+            qj_free(&d);
+            return false;
+        }
+    } else if (*rope_type && strcmp(rope_type, "default")) {
+        qw_errf(err, errcap, "rope_scaling: rope_type \"%s\" is not implemented", rope_type);
+        qj_free(&d);
+        return false;
+    }
+
     /* Quantisation may appear as "quantization" or "quantization_config". */
     const qj_node *q = qj_get(&d, root, "quantization");
     if (!q) q = qj_get(&d, root, "quantization_config");
@@ -2076,9 +2118,9 @@ qwasar_engine *qwasar_engine_load(const qwasar_options *opts, char *err, size_t 
 
     if (!qw_load_config(e, err, errcap))   goto fail;
 
-    /* Context length is the caller's choice, bounded by what the model was
-     * trained for.  The full 262144 would be a 16 GB KV cache and does not fit
-     * alongside the weights, so the default is deliberately far lower. */
+    /* Context length is the caller's choice, bounded by the model's window --
+     * what it was trained for, or YaRN's extension of it.  The 27B's full
+     * 262144 is a 16 GB KV cache, so the default is deliberately far lower. */
     e->context_size = opts->context_size > 0 ? opts->context_size : 32768;
     if (e->context_size > e->config.max_position_embeddings)
         e->context_size = e->config.max_position_embeddings;
@@ -2273,6 +2315,10 @@ void qwasar_engine_print_info(const qwasar_engine *e, FILE *out) {
             c->rotary_dim, c->head_dim,
             c->mrope_interleaved ? "interleaved" : "chunked",
             c->mrope_section[0], c->mrope_section[1], c->mrope_section[2]);
+    if (c->rope_yarn)
+        fprintf(out, "yarn       factor %.2f over %d trained -> window %d, mscale %.4f\n",
+                (double)c->rope_yarn_factor, c->rope_yarn_original,
+                c->max_position_embeddings, (double)c->rope_mscale);
     fprintf(out, "delta-net  %d v heads x %d, %d k heads x %d (gqa %d), conv k=%d over %d ch\n",
             c->linear_num_value_heads, c->linear_value_head_dim,
             c->linear_num_key_heads, c->linear_key_head_dim,

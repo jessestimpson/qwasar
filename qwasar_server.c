@@ -1375,7 +1375,8 @@ static void usage(FILE *out) {
         "      --host <addr>   bind address (default 127.0.0.1)\n"
         "      --port <n>      port (default 8080)\n"
         "      --ctx <n>       context size in tokens (default: what the machine\n"
-        "                      holds beside the weights, up to the model's window)\n"
+        "                      holds beside the weights, up to the trained window;\n"
+        "                      past it, to YaRN's, only when set here)\n"
         "      --live <n>      sessions kept in memory at once (default: from the\n"
         "                      same arithmetic; 1 on a 32 GB machine)\n"
         "      --reserve <f>   fraction of the GPU memory limit to plan the context\n"
@@ -1519,6 +1520,9 @@ int main(int argc, char **argv) {
     /* What the engine took: the profile's context, or the override, never
      * past the model's window (the engine caps it the same way). */
     so.ctx = opts.context_size < prof.max_ctx ? opts.context_size : prof.max_ctx;
+    /* A context over the profile's would keep the live set sized for the
+     * profile's -- four 1M-token sessions do not fit where four 262K ones do. */
+    if (so.ctx > prof.ctx && so.live <= 0) prof.live = qw_profile_live_for(&prof, so.ctx);
     so.verbose = sv.verbose;
     sv.st = qw_store_open(e, tok, opts.model_path, &prof, &so, err, sizeof err);
     if (!sv.st) { fprintf(stderr, "qwasar-server: %s\n", err); return 1; }
@@ -1547,7 +1551,8 @@ int main(int argc, char **argv) {
     else snprintf(limit, sizeof limit, "whatever the context has room for");
     qw_log("%s loaded in %.1fs; context %d tokens, %d live session%s, output limit %s, "
             "checkpoints %s, sessions in %s",
-            model_name, qw_now() - t_load, qw_store_ctx(sv.st), prof.live, prof.live == 1 ? "" : "s",
+            model_name, qw_now() - t_load, qw_store_ctx(sv.st),
+            so.live > 0 ? so.live : prof.live, (so.live > 0 ? so.live : prof.live) == 1 ? "" : "s",
             limit, so.no_cache ? "off" : "on", qw_store_state_dir(sv.st));
     qw_log("listening on http://%s:%d  (model %s)", host, port, model_id);
 

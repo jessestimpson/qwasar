@@ -186,14 +186,47 @@ static void test_rope_tables(const qw_config *cfg) {
            counts[0], counts[1], counts[2]);
 }
 
+/* YaRN at factor 4 over the 27B's trained 262144, pinned against an
+ * independent transcription of transformers' _compute_yarn_parameters
+ * (correction range [14, 22] at beta 32 / 1): below the range the
+ * frequencies are untouched, above it divided by four, a ramp between. */
+static void test_rope_yarn_tables(const qw_config *cfg) {
+    uint8_t axis[64];
+    float inv[64], base[64];
+    qw_rope_tables(axis, base, cfg->rotary_dim, cfg->rope_theta, cfg->mrope_section);
+    memcpy(inv, base, sizeof inv);
+    qw_rope_yarn(inv, cfg->rotary_dim, cfg->rope_theta, 4.0f, 262144, 32.0f, 1.0f);
+
+    static const struct { int j; double want; } ref[] = {
+        {  0, 1.0 },                     { 13, 0.0014330125702369627 },
+        { 14, 0.0008659643233600654 },   { 15, 0.0004742398226801046 },
+        { 18, 7.217387404309113e-05 },   { 21, 8.759770071179004e-06 },
+        { 22, 3.8498163151487305e-06 },  { 31, 4.137042749857954e-08 },
+    };
+    for (size_t i = 0; i < sizeof ref / sizeof *ref; i++) {
+        const double got = inv[ref[i].j];
+        CHECK(fabs(got - ref[i].want) / ref[i].want < 1e-6,
+              "yarn inv_freq[%d] = %.12g, expected %.12g", ref[i].j, got, ref[i].want);
+    }
+    for (int j = 0; j <= 14; j++)
+        CHECK(inv[j] == base[j], "yarn moved inv_freq[%d] below the correction range", j);
+    CHECK(fabsf(qw_yarn_mscale(4.0f) - 1.1386294361f) < 1e-6f,
+          "yarn mscale(4) = %.9g", (double)qw_yarn_mscale(4.0f));
+    CHECK(qw_yarn_mscale(1.0f) == 1.0f, "yarn mscale(1) = %g", (double)qw_yarn_mscale(1.0f));
+    printf("  %-30s factor 4 over 262144, ramp [14, 22], mscale %.4f\n", "rope yarn tables",
+           (double)qw_yarn_mscale(4.0f));
+}
+
 static void test_rope(const qw_config *cfg, int32_t rows, int32_t heads, bool multimodal,
-                      int32_t base_pos) {
+                      int32_t base_pos, bool yarn) {
     const int32_t hd = cfg->head_dim, rd = cfg->rotary_dim, half = rd / 2;
     size_t n = (size_t)rows * heads * hd;
 
     uint8_t axis[64];
     float inv[64];
     qw_rope_tables(axis, inv, rd, cfg->rope_theta, cfg->mrope_section);
+    const float mscale = yarn ? qw_yarn_mscale(4.0f) : 1.0f;
+    if (yarn) qw_rope_yarn(inv, rd, cfg->rope_theta, 4.0f, 262144, 32.0f, 1.0f);
 
     qw_buf xb = qw_buf_alloc(n * sizeof(float));
     qw_buf pb = qw_buf_alloc((size_t)3 * rows * sizeof(int32_t));
@@ -218,12 +251,12 @@ static void test_rope(const qw_config *cfg, int32_t rows, int32_t heads, bool mu
 
     qw_cmd c = qw_cmd_begin();
     qw_op_rope_partial(c, qw_ref_at(xb, 0), qw_ref_at(pb, 0), qw_ref_at(ab, 0),
-                       qw_ref_at(fb, 0), rows, heads, hd, rd);
+                       qw_ref_at(fb, 0), rows, heads, hd, rd, mscale);
     qw_cmd_wait(c);
     CHECK(qw_cmd_error(c) == NULL, "rope: %s", qw_cmd_error(c));
     qw_cmd_free(c);
 
-    qw_cpu_rope_partial(ref, pos, axis, inv, rows, heads, hd, rd);
+    qw_cpu_rope_partial(ref, pos, axis, inv, rows, heads, hd, rd, mscale);
 
     size_t at = 0;
     double l2   = rel_l2(x, ref, n);
@@ -244,17 +277,20 @@ static void test_rope(const qw_config *cfg, int32_t rows, int32_t heads, bool mu
             if (x[(size_t)rh * hd + i] != fresh[(size_t)rh * hd + i]) tail_intact = false;
     CHECK(tail_intact, "rope modified dims past rotary_dim");
 
-    /* And the rotation must preserve the norm of the pair it acts on. */
+    /* And the rotation must preserve the norm of the pair it acts on --
+     * scaled by mscale squared under YaRN. */
     double n_before = 0, n_after = 0;
     for (int32_t i = 0; i < rd; i++) {
         n_before += (double)fresh[i] * fresh[i];
         n_after  += (double)x[i] * x[i];
     }
+    n_after /= (double)mscale * mscale;
     CHECK(fabs(n_before - n_after) / n_before < 1e-5,
           "rope changed the rotated-block norm: %g -> %g", n_before, n_after);
 
     printf("  %-30s rows=%-3d heads=%-3d %s  rel l2 %.2e  max abs %.2e\n",
-           "rope partial", rows, heads, multimodal ? "mrope" : "text ", l2, mabs);
+           yarn ? "rope partial, yarn" : "rope partial", rows, heads,
+           multimodal ? "mrope" : "text ", l2, mabs);
     free(ref); free(fresh);
     qw_buf_free(xb); qw_buf_free(pb); qw_buf_free(ab); qw_buf_free(fb);
 }
@@ -394,12 +430,16 @@ int main(int argc, char **argv) {
                         cfg->linear_value_head_dim, cfg->linear_num_value_heads, eps);
 
     test_rope_tables(cfg);
-    test_rope(cfg, 1, cfg->num_attention_heads, false, 100);
-    test_rope(cfg, 5, cfg->num_key_value_heads, false, 100);
-    test_rope(cfg, 5, cfg->num_attention_heads, true, 100);
+    test_rope_yarn_tables(cfg);
+    test_rope(cfg, 1, cfg->num_attention_heads, false, 100, false);
+    test_rope(cfg, 5, cfg->num_key_value_heads, false, 100, false);
+    test_rope(cfg, 5, cfg->num_attention_heads, true, 100, false);
     /* Near max_position_embeddings: cos/sin must still reduce the argument
      * correctly at angles of ~2.6e5 radians. */
-    test_rope(cfg, 2, cfg->num_attention_heads, false, 262000);
+    test_rope(cfg, 2, cfg->num_attention_heads, false, 262000, false);
+    /* And near YaRN's 4x window, ~1e6 radians on the frequencies it keeps. */
+    test_rope(cfg, 5, cfg->num_attention_heads, false, 100, true);
+    test_rope(cfg, 2, cfg->num_attention_heads, false, 1048000, true);
     test_embed(e, cfg);
     test_split_and_add(cfg);
 

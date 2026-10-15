@@ -166,6 +166,10 @@ static bool qw_alloc_all(qwasar_session *s, char *err, size_t errcap) {
     }
     qw_rope_tables(qw_buf_contents(s->rope_axis), qw_buf_contents(s->rope_inv_freq),
                    c->rotary_dim, c->rope_theta, c->mrope_section);
+    if (c->rope_yarn)
+        qw_rope_yarn(qw_buf_contents(s->rope_inv_freq), c->rotary_dim, c->rope_theta,
+                     c->rope_yarn_factor, c->rope_yarn_original,
+                     c->rope_yarn_beta_fast, c->rope_yarn_beta_slow);
     return true;
 }
 
@@ -666,10 +670,12 @@ static void qw_encode_attention_layer(qwasar_session *s, qw_cmd c,
 
     qw_op_rope_partial(c, qw_ref_at(s->q, 0), qw_ref_at(s->positions, 0),
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim,
+                       cfg->rope_mscale);
     qw_op_rope_partial(c, qw_ref_at(s->k, 0), qw_ref_at(s->positions, 0),
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim,
+                       cfg->rope_mscale);
 
     qw_op_kv_write(c, qw_ref_at(s->kcache, kv_stride * fi * sizeof(uint16_t)),
                    qw_ref_at(s->vcache, kv_stride * fi * sizeof(uint16_t)),
@@ -745,10 +751,12 @@ static void qw_encode_mtp_rows(qwasar_session *s, qw_cmd c, qw_ref hidden,
 
     qw_op_rope_partial(c, qw_ref_at(s->q, 0), pos,
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_attention_heads, hd, cfg->rotary_dim,
+                       cfg->rope_mscale);
     qw_op_rope_partial(c, qw_ref_at(s->k, 0), pos,
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
-                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim);
+                       rows, cfg->num_key_value_heads, hd, cfg->rotary_dim,
+                       cfg->rope_mscale);
 
     qw_op_kv_write(c, qw_ref_at(s->mtp_kcache, 0), qw_ref_at(s->mtp_vcache, 0),
                    qw_ref_at(s->k, 0), qw_ref_at(s->v, 0),

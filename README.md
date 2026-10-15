@@ -194,6 +194,29 @@ resending it. [docs/server.md](docs/server.md) has the endpoints, the
 parameters, why stateless clients so often miss the cache on a recurrent
 model, and how checkpoints work.
 
+### Past 262K: the 27B to 1M with YaRN
+
+The 27B was trained to 262,144 tokens. A config with Qwen's YaRN settings
+takes it to 1,048,576, and on a 128 GB Mac its KV cache (64 KB a token, ~69 GB
+at 1M) fits beside the weights for one session. Make a model directory whose
+weights are the 27B's and whose `config.json` adds, under `rope_parameters`,
+`"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144`,
+then ask for the context explicitly:
+
+```
+./qwasar-server -m ./qwasar-27b-1m --ctx 1048576
+```
+
+Without `--ctx` the server still sizes context within the trained window; with
+it, the live set is resized to what fits (one session at 1M). YaRN is static,
+so it is on for short prompts too, where it may cost a little -- keep the
+plain directory for everyday use. Flash-Next has no YaRN path yet.
+
+On the M5 Max, a needle planted at token ~294K of a 334K-token prompt was
+found (greedy), and one at 31K of 62K; the 334K prefill took 47 minutes
+(~117 t/s). A full 1M prefill is hours: attention dominates past ~130K, and
+[PLAN-27b-prefill.md](PLAN-27b-prefill.md) is the plan to bring it down.
+
 ## Run it: the terminal agent
 
 ```

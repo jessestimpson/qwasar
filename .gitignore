@@ -31,6 +31,7 @@ qwasar-model
 qwasar-9b
 qwasar-27b
 qwasar-35b-a3b
+qwasar-27b-1m
 qwasar-27b-mtp
 qwasar-flash-next
 # the names download_model.sh used before 27b and 27b-mtp

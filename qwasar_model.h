@@ -317,7 +317,15 @@ typedef struct {
     int32_t rotary_dim;          /* head_dim * partial_rotary_factor */
     int32_t mrope_section[3];
     bool    mrope_interleaved;
-    int32_t max_position_embeddings;
+    int32_t max_position_embeddings;  /* the window, YaRN's extension included */
+
+    /* YaRN (rope_type "yarn"): the frequencies are re-spaced at load and the
+     * rotated dims scaled by rope_mscale; with it off, rope_mscale is 1. */
+    bool    rope_yarn;
+    float   rope_yarn_factor;
+    int32_t rope_yarn_original;       /* the trained window, original_max_position_embeddings */
+    float   rope_yarn_beta_fast, rope_yarn_beta_slow;
+    float   rope_mscale;
 
     /* explicit layer schedule, when config.json carries `layer_types` */
     bool    layer_types_given;
@@ -534,7 +542,7 @@ void qw_cpu_gated_delta(float *y, const float *q, const float *k, const float *v
 
 void qw_cpu_rope_partial(float *x, const int32_t *pos, const uint8_t *axis,
                          const float *inv_freq, int32_t rows, int32_t heads,
-                         int32_t head_dim, int32_t rotary_dim);
+                         int32_t head_dim, int32_t rotary_dim, float mscale);
 void qw_cpu_embed_q4(float *y, const int32_t *tokens, const uint32_t *w,
                      const uint16_t *scales, const uint16_t *biases,
                      int32_t hidden, int32_t n_tokens, int32_t group);

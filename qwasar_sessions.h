@@ -44,11 +44,16 @@ typedef struct {
                                  * cache mode, else 0 */
     uint64_t fixed;             /* per-session bytes that do not grow with context */
     double   reserve;           /* fraction of the working set spent; 0.85 by default */
-    int32_t  max_ctx;           /* the model's trained window */
+    int32_t  max_ctx;           /* the model's window, YaRN's extension included */
+    int32_t  native_ctx;        /* the trained window; ctx is chosen within it */
     int32_t  ctx;               /* what a session gets */
     int      live;              /* how many may be live at once */
     char     note[200];         /* "" or why the machine is short */
 } qw_profile;
+
+/* Live sessions that fit at `ctx` tokens each, for a context set over the
+ * profile's own (--ctx); at least one. */
+int qw_profile_live_for(const qw_profile *p, int32_t ctx);
 
 /* Reads config.json and the shard headers under `model_path`; touches no
  * weights.  `working_set` 0 means ask Metal.  `reserve` is the fraction of

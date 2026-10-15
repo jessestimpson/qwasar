@@ -377,12 +377,20 @@ void qw_op_embed_q4(qw_cmd c, qw_ref y, qw_ref tokens,
  * Build the last two with qw_rope_tables(); for text-only input all three
  * position rows are identical and the axis selection is a no-op. */
 void qw_op_rope_partial(qw_cmd c, qw_ref x, qw_ref pos, qw_ref axis, qw_ref inv_freq,
-                        int32_t rows, int32_t heads, int32_t head_dim, int32_t rotary_dim);
+                        int32_t rows, int32_t heads, int32_t head_dim, int32_t rotary_dim,
+                        float mscale);
 
 /* Fills the interleaved-MRoPE axis selector and the inverse frequencies.
  * Both arrays are rotary_dim/2 long. */
 void qw_rope_tables(uint8_t *axis, float *inv_freq, int32_t rotary_dim,
                     float theta, const int32_t mrope_section[3]);
+
+/* YaRN: re-spaces the inv_freq qw_rope_tables built for a window `factor`
+ * times the trained one; the rotated dims then take qw_yarn_mscale(factor)
+ * as qw_op_rope_partial's mscale. */
+void  qw_rope_yarn(float *inv_freq, int32_t rotary_dim, float theta, float factor,
+                   int32_t original, float beta_fast, float beta_slow);
+float qw_yarn_mscale(float factor);
 
 void qw_op_add_inplace(qw_cmd c, qw_ref y, qw_ref x, int32_t n);
 void qw_op_mul_sigmoid(qw_cmd c, qw_ref y, qw_ref gate, int32_t n);
