@@ -1,7 +1,8 @@
 // SessionView.swift -- the transcript and the composer.
 //
-// PLAN.md 5.2: items, not a text stream. A tool call is a card, reasoning is a
-// fold, and the turn footer states what the turn cost. PLAN.md 5.4: prefill is
+// PLAN.md 5.2: items, not a text stream. A tool call and a reasoning block are
+// each one quiet line until opened, and the turn footer states what the turn
+// cost. PLAN.md 5.4: prefill is
 // a determinate bar with real numbers, because a cold prompt is the longest
 // part of a turn and a spinner during it reads as a hang.
 
@@ -770,6 +771,22 @@ struct StatusFooter: View {
 
 // MARK: - Rows
 
+/// The body of an opened row -- a call's arguments and result, a reasoning
+/// block's text -- set in from the line that opened it, under a hairline that
+/// says what it belongs to.
+private struct Unfolded<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) { content }
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                Rectangle().fill(Color.secondary.opacity(0.25)).frame(width: 1)
+            }
+            .padding(.leading, 3)     // under the middle of the line's marker
+    }
+}
+
 /// Reasoning, collapsed by default.
 ///
 /// Hand-rolled rather than a `DisclosureGroup`, which on macOS reserves
@@ -779,40 +796,53 @@ struct StatusFooter: View {
 /// appears before nearly every assistant message, so it read as a gap rather
 /// than as a heading.
 ///
-/// Collapsed, this is exactly the label. Open, the body is 6pt under it.
+/// Collapsed, this is one dim line -- "Thought", and what it cost -- with no
+/// icon and no chevron: it precedes nearly every reply, and anything louder
+/// competes with the reply. The pointer over it is the affordance. Open, the
+/// text is 6pt under it.
 private struct ReasoningBlock: View {
     let text: String
     let tokens: Int?
+    var isStreaming = false
     @State private var expanded = false
+    @State private var hovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: expanded ? 6 : 0) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                HStack(spacing: 6) {
+                    Text("∴").foregroundStyle(.tertiary)
                     // Tokens, not characters: tokens are what this cost, in
                     // time and in context. Characters are an artefact of the
                     // encoding. Older transcripts have no count and say so by
                     // omission.
-                    Label(tokens.map { "reasoning · \($0) tokens" } ?? "reasoning",
-                          systemImage: "brain")
+                    Text([isStreaming ? "Thinking…" : "Thought",
+                          tokens.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
+                        .italic()
+                        .monospacedDigit()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .opacity(hovering || expanded ? 1 : 0)
+                    Spacer(minLength: 0)
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hovering ? .primary : .secondary)
                 .contentShape(.rect)     // the whole strip is the hit target
             }
             .buttonStyle(.plain)
+            .onHover { hovering = $0 }
 
             if expanded {
-                Text(text)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Unfolded {
+                    Text(text)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }
@@ -845,7 +875,7 @@ struct TranscriptRow: View {
         case .reasoning(let t):
             // The model always reasons, so this is a first-class item with its
             // own affordance rather than an oddity to hide (PLAN.md 5.2).
-            ReasoningBlock(text: t, tokens: item.tokens)
+            ReasoningBlock(text: t, tokens: item.tokens, isStreaming: isStreaming)
 
         case .tool(let name, let args, let result):
             ToolCard(name: name, arguments: args, result: result)
@@ -911,114 +941,142 @@ struct PendingCallRow: View {
     let tokens: Int
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            ProgressView().controlSize(.small).scaleEffect(0.7)
+        // The line the finished ToolCard will be, so nothing jumps when the
+        // call lands: its marker still turning, its summary not yet known.
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            ProgressView().controlSize(.mini).frame(width: 8)
             Text(name ?? "tool call")
-                .font(.callout.weight(.medium).monospaced())
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(name == nil ? .secondary : .primary)
             if !keys.isEmpty {
                 Text(keys.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
             Text("\(tokens) tokens")
                 .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.07), in: .rect(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1))
     }
 }
 
-/// PLAN.md 5.2: a card, with long values elided to one line and the result
-/// collapsed past three lines -- the same cut the C agent's TOOL_RESULT_LINES
-/// makes, for the same reason.
+/// A tool call: one line until it is opened.
+///
+/// It was a card -- a filled box, the arguments on a second line, the first
+/// three lines of the result under that -- and a turn that reads six files was
+/// six of them, burying the two sentences the model wrote in between. The
+/// transcript is the conversation; a call is a footnote to it until someone
+/// wants to see it.
+///
+/// So, collapsed: a marker, the tool, and what the call was for -- the model's
+/// own words when it gave some (Bash's `description`), else its arguments
+/// elided to the line -- and at the far end how much came back. Nothing of the
+/// result itself. Clicking anywhere on the line opens the whole call: every
+/// argument in full (an Edit as its diff), then the result, cut at
+/// `resultCut` lines with the rest one more click away.
 struct ToolCard: View {
     let name: String
     let arguments: [String: String]
     let result: String?
 
+    /// The call opened: its arguments and its result.
     @State private var expanded = false
-    /// The call in full: every argument, whole, selectable.
-    @State private var showCall = false
+    /// The result past its first `resultCut` lines.
+    @State private var showAll = false
+    @State private var hovering = false
+
+    private static let resultCut = 12
 
     private var resultLines: [Substring] { (result ?? "").split(separator: "\n", omittingEmptySubsequences: false) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // The model's own words for what the call is for, when it gave
-            // some (Bash's `description`), are the headline: "Bash · List
-            // the project's files" reads at a glance where the command does
-            // not.  The arguments follow, quieter, on their own line.
-            HStack(spacing: 8) {
-                Image(systemName: icon).foregroundStyle(.secondary).font(.caption)
-                Text(name).font(.system(.callout, design: .monospaced)).bold()
-                if let purpose {
-                    Text("·").foregroundStyle(.tertiary)
-                    Text(purpose).font(.callout).lineLimit(2)
-                } else if !showCall {
-                    argumentLine
-                        .contentShape(Rectangle())
-                        .onTapGesture { showCall = true }
-                }
-                Spacer()
-                if result == nil { ProgressView().controlSize(.small) }
-                if !shownArguments.isEmpty {
-                    Button { showCall.toggle() } label: {
-                        Image(systemName: showCall ? "chevron.up" : "chevron.down")
-                            .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: expanded ? 6 : 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    marker
+                    Text(name)
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    Text(purpose ?? argumentSummary)
+                        .font(purpose == nil ? .system(.caption, design: .monospaced) : .caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .opacity(hovering || expanded ? 1 : 0)
+                    Spacer(minLength: 8)
+                    if let outcome {
+                        Text(outcome)
+                            .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                            .lineLimit(1).layoutPriority(1)
                     }
-                    .buttonStyle(.plain)
-                    .help(showCall ? "Hide the call" : "Show the whole call")
                 }
+                .contentShape(.rect)     // the whole line is the hit target
             }
-            if showCall, name == "Edit", let old = arguments["old_string"] ?? arguments["old"],
-               let new = arguments["new_string"] ?? arguments["new"] {
-                EditDiffView(path: arguments["file_path"] ?? arguments["path"] ?? "",
-                             old: old, new: new,
-                             replaceAll: arguments["replace_all"] == "true")
-                    .padding(.leading, 22)
-            } else if showCall {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(shownArguments, id: \.key) { k, v in
-                        VStack(alignment: .leading, spacing: 2) {
-                            if shownArguments.count > 1 || k != "command" {
-                                Text(k).font(.caption2).foregroundStyle(.tertiary)
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(expanded ? "Hide the call" : "Show the whole call and its result")
+
+            if expanded {
+                Unfolded {
+                    call
+                    if let result, !result.isEmpty {
+                        Text(showAll ? result
+                                     : resultLines.prefix(Self.resultCut).joined(separator: "\n"))
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if resultLines.count > Self.resultCut {
+                            Button(showAll ? "show less"
+                                           : "\(resultLines.count - Self.resultCut) more lines") {
+                                showAll.toggle()
                             }
-                            Text(v)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(6)
-                                .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 4))
+                            .font(.caption).buttonStyle(.plain).foregroundStyle(.tint)
                         }
                     }
                 }
-                .padding(.leading, 22)
-            } else if purpose != nil, !shownArguments.isEmpty {
-                argumentLine.padding(.leading, 22)
-                    .contentShape(Rectangle())
-                    .onTapGesture { showCall = true }
             }
-            if let result, !result.isEmpty {
-                Text(expanded ? result : resultLines.prefix(3).joined(separator: "\n"))
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if resultLines.count > 3 {
-                    Button(expanded ? "show less" : "\(resultLines.count - 3) more lines") {
-                        expanded.toggle()
+        }
+    }
+
+    /// Running, or done: the one thing about a call worth seeing from across
+    /// the room.
+    @ViewBuilder private var marker: some View {
+        if result == nil {
+            ProgressView().controlSize(.mini).frame(width: 8)
+        } else {
+            Circle().fill(Color.secondary.opacity(0.55)).frame(width: 6, height: 6)
+                .frame(width: 8)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
+        }
+    }
+
+    /// The call in full: every argument, whole, selectable.
+    @ViewBuilder private var call: some View {
+        if name == "Edit", let old = arguments["old_string"] ?? arguments["old"],
+           let new = arguments["new_string"] ?? arguments["new"] {
+            EditDiffView(path: arguments["file_path"] ?? arguments["path"] ?? "",
+                         old: old, new: new,
+                         replaceAll: arguments["replace_all"] == "true")
+        } else {
+            ForEach(shownArguments, id: \.key) { k, v in
+                VStack(alignment: .leading, spacing: 2) {
+                    if shownArguments.count > 1 || k != "command" {
+                        Text(k).font(.caption2).foregroundStyle(.tertiary)
                     }
-                    .font(.caption).buttonStyle(.plain).foregroundStyle(.tint)
+                    Text(v)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                        .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 4))
                 }
             }
         }
-        .padding(10)
-        .background(Color.secondary.opacity(0.07), in: .rect(cornerRadius: 8))
     }
 
     /// What the call is for, in the model's words, if it said.
@@ -1037,32 +1095,26 @@ struct ToolCard: View {
         arguments.filter { $0.key != "description" }.sorted { $0.key < $1.key }
     }
 
-    private var argumentLine: some View {
-        HStack(spacing: 8) {
-            ForEach(shownArguments, id: \.key) { k, v in
-                Text("\(k)=\(oneLine(v))")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary).lineLimit(1)
-            }
-        }
+    /// The arguments on one line. A call with a single argument -- a path, a
+    /// pattern, a command -- is that value; naming it would be noise.
+    private var argumentSummary: String {
+        let a = shownArguments
+        if a.count == 1 { return oneLine(a[0].value) }
+        return a.map { "\($0.key)=\(oneLine($0.value))" }.joined(separator: "  ")
     }
 
-    private var icon: String {
-        switch name {
-        case "Read": return "doc.text"
-        case "Write", "Edit": return "pencil"
-        case "Glob": return "folder"
-        case "Grep": return "magnifyingglass"
-        case "Bash": return "terminal"
-        case "TodoWrite": return "checklist"
-        case UserQuestions.toolName: return "questionmark.bubble"
-        default:     return "wrench.and.screwdriver"
-        }
+    /// How much came back, for the end of the line. Nothing while the call
+    /// runs: the marker says that.
+    private var outcome: String? {
+        guard let result else { return nil }
+        if result.isEmpty { return "no output" }
+        let n = resultLines.count - (result.hasSuffix("\n") ? 1 : 0)
+        return n == 1 ? "1 line" : "\(n) lines"
     }
 
     private func oneLine(_ v: String) -> String {
         let first = v.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? v
-        return first.count > 52 ? String(first.prefix(52)) + "…" : first
+        return first.count > 72 ? String(first.prefix(72)) + "…" : first
     }
 }
 
