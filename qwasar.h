@@ -19,11 +19,19 @@
 typedef struct qwasar_engine  qwasar_engine;
 typedef struct qwasar_session qwasar_session;
 
+/* The positions the GPU holds in the host cache mode, as the tools set it:
+ * 134 MB of keys and values for Qwen4 35B-A3B. */
+#define QWASAR_KV_HOST_TOKENS 65536
+
 typedef struct {
     const char *model_path;   /* directory holding config.json + *.safetensors */
     const char *mtp_path;     /* optional MTP draft head directory; NULL to skip */
     int         context_size;  /* max tokens; 0 = engine default (32768) */
     int         prefill_chunk; /* tokens per forward pass; 0 = default (256) */
+    int         kv_host_tokens; /* > 0: the host cache mode.  The KV cache is in
+                                 * host memory and the GPU holds this many
+                                 * positions of it.  Qwen4 family only.
+                                 * 0 = the KV cache is on the GPU. */
     bool        verbose;
 } qwasar_options;
 

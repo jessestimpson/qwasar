@@ -133,7 +133,8 @@ What a client needs before opening anything.
   "live_sessions": 1,
   "profile": {"physical_bytes": 147578404864, "working_set_bytes": 115448000000,
               "weights_bytes": 79520000000, "kv_bytes_per_token": 32768,
-              "session_fixed_bytes": 1100000000, "reserve": 0.85},
+              "session_fixed_bytes": 1100000000, "reserve": 0.85,
+              "host_cache": false, "host_bytes_per_token": 0},
   "capabilities": {"reasoning": true, "images": true, "video": true,
                    "speculation": false, "rewind": false, "fork": false},
   "sessions": {"total": 7, "live": 1, "queued": 0},
@@ -147,7 +148,11 @@ be live at once. Both are derived by the server from the model and the
 machine (`PLAN-qwasar.md` §2.3 carries the arithmetic over from Crucible),
 not passed in by a client. `profile.reserve` is the fraction of
 `working_set_bytes` the server plans for: 0.85 unless the server was started
-with `--reserve <f>` (0.50 to 0.98). `capabilities` is how the API generalises: a
+with `--reserve <f>` (0.50 to 0.98). `profile.host_cache` is true when the
+server runs in the host cache mode (`--host-cache`, Qwen4 family): the KV
+cache is in host memory, `kv_bytes_per_token` is the remaining GPU cost of a
+token, and `host_bytes_per_token` is the host memory cost of a token.
+`capabilities` is how the API generalises: a
 model with no reasoning channel says so and never emits `reasoning`; a
 server for a model whose cache can be truncated may say `"rewind": true` and
 accept the reserved field in §5.1. Nothing else in this document changes.

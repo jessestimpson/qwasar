@@ -71,11 +71,13 @@ static void handle_server(qw_store *st, conn *c) {
     str_printf(&b, "}, \"context\": %d, \"live_sessions\": %d, "
                    "\"profile\": {\"physical_bytes\": %llu, \"working_set_bytes\": %llu, "
                    "\"weights_bytes\": %llu, \"kv_bytes_per_token\": %llu, "
-                   "\"session_fixed_bytes\": %llu, \"reserve\": %.2f, \"max_context\": %d",
+                   "\"session_fixed_bytes\": %llu, \"reserve\": %.2f, \"max_context\": %d, "
+                   "\"host_cache\": %s, \"host_bytes_per_token\": %llu",
                qw_store_ctx(st), p->live,
                (unsigned long long)p->physical, (unsigned long long)p->working_set,
                (unsigned long long)p->weights, (unsigned long long)p->kv_per_token,
-               (unsigned long long)p->fixed, p->reserve, p->max_ctx);
+               (unsigned long long)p->fixed, p->reserve, p->max_ctx,
+               p->host_per_token ? "true" : "false", (unsigned long long)p->host_per_token);
     if (p->note[0]) { str_puts(&b, ", \"note\": "); str_jsons(&b, p->note); }
     str_printf(&b, "}, \"capabilities\": {\"reasoning\": true, \"images\": %s, \"video\": %s, "
                    "\"speculation\": false, \"rewind\": false, \"fork\": false}, "

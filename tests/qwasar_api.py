@@ -14,6 +14,8 @@ starts it, and it is stopped when the process exits.  Environment:
   QWASAR_TEST_MODEL     model directory for the spawned server (default: the
                         server's own resolution -- QWASAR_MODEL, ./qwasar-model)
   QWASAR_SERVER_BIN     server binary (default ./qwasar-server)
+  QWASAR_TEST_SERVER_ARGS  more arguments for the spawned server, separated by
+                        spaces (e.g. --host-cache)
   QWASAR_STARTUP_SECS   how long to wait for the model to load (default 600)
 
 Every helper opens a connection, uses it, and closes it, so the tests never
@@ -150,6 +152,7 @@ def ensure_server():
     model = os.environ.get("QWASAR_TEST_MODEL")
     if model:
         cmd += ["-m", model]
+    cmd += os.environ.get("QWASAR_TEST_SERVER_ARGS", "").split()
 
     _LOG = tempfile.NamedTemporaryFile("w+", prefix="qwasar-server-", suffix=".log", delete=False)
     _SPAWNED = subprocess.Popen(cmd, cwd=ROOT, stdout=_LOG, stderr=subprocess.STDOUT)

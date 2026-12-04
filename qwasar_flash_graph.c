@@ -31,6 +31,10 @@
 #define QW_FLASH_FLUSH_LAYERS 4
 
 struct qw_flash_state {
+    /* The host cache mode: a position's index in the GPU buffer, valid while
+     * kvh_at[position] == kvh_epoch. */
+    int32_t  *kvh_idx;
+    uint32_t *kvh_at, kvh_epoch;
     /* streams and mixers */
     qw_buf h4, n4, mixd, mixu, inj;
     /* MoE */
@@ -101,6 +105,15 @@ struct qw_flash_state *qw_flash_state_renew(qwasar_session *s, struct qw_flash_s
         qw_flash_state_free(old);
     }
     f->max_blocks = s->max_ctx / c->indexer_compress_ratio;
+    if (s->kv_gpu_tokens > 0) {
+        f->kvh_idx = malloc((size_t)s->max_ctx * sizeof *f->kvh_idx);
+        f->kvh_at  = calloc((size_t)s->max_ctx, sizeof *f->kvh_at);
+        if (!f->kvh_idx || !f->kvh_at) {
+            qw_verrf(err, errcap, "out of memory");
+            qw_flash_state_free(f);
+            return NULL;
+        }
+    }
     f->ple_state_len = (c->ple_conv_kernel_size - 1) * c->ngram_size;
     f->last_eos = -1;
     f->dbg_stop_layer = -1;
@@ -180,6 +193,8 @@ void qw_flash_state_free(struct qw_flash_state *f) {
     if (f->gather_group) { gather_join(f); dispatch_release(f->gather_group); }
     qw_buf *all[] = { QW_FLASH_BUFS(f) };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) qw_buf_free(*all[i]);
+    free(f->kvh_idx);
+    free(f->kvh_at);
     free(f);
 }
 
@@ -403,6 +418,105 @@ static void encode_ple(qwasar_session *s, qw_cmd c, const qw_ple *P, int32_t row
     qw_op_add_inplace(c, qw_ref_at(f->h4, 0), qw_ref_at(f->ple_conv, 0), rows * HH);
 }
 
+/* ---- the host cache mode ------------------------------------------------------
+ *
+ * Metal counts every buffer a command binds against the GPU memory limit,
+ * and the KV cache is 71% of what a token of context costs there.  Sparse
+ * attention reads few of its positions: a query reads at most
+ * indexer_budget positions and one block.  In this mode the KV cache is in
+ * host memory (qwasar_session.host_k, host_v), and the GPU has one buffer of
+ * kv_gpu_tokens positions that every layer uses in turn.
+ *
+ * An attention step in this mode:
+ *   1. The GPU computes the keys, the values and the selection lists.
+ *   2. qw_cmd_sync waits for them.
+ *   3. The CPU writes the chunk's keys and values to the host cache.
+ *   4. The CPU copies the positions the lists name into the GPU buffer and
+ *      rewrites each list entry to the position's index in the buffer.
+ *   5. The GPU runs the attention kernel of the other mode on the buffer.
+ * When the lists of a chunk name more positions than the buffer holds, the
+ * rows are taken in groups, with a qw_cmd_sync between groups.
+ *
+ * The kernels and the order of each list are those of the other mode, so
+ * the outputs are identical.  Measured on Qwen4 35B-A3B, M4, 32 GB: decode
+ * is 10-15% slower; prefill is 8% slower at 4.5K tokens and equal at 68K. */
+static void encode_qsa_host(qwasar_session *s, qw_cmd c, const qw_layer *L, int32_t fi, int32_t rows,
+                            bool dense, qw_ref iq, qw_ref ipool) {
+    struct qw_flash_state *f = s->flash;
+    const qw_config *cfg = s->cfg;
+    const qw_shape  *sh  = s->shape;
+    const int32_t hd = cfg->head_dim, KVH = cfg->num_key_value_heads, CAP = s->kv_gpu_tokens;
+    const int32_t ratio = cfg->indexer_compress_ratio, block_topk = cfg->indexer_budget / ratio;
+    const float scale = 1.0f / sqrtf((float)hd);
+    if (!dense) {
+        qw_op_qsa_scores_pooled(c, qw_ref_at(f->iscores, 0), iq, ipool, rows, cfg->indexer_n_heads,
+                                cfg->indexer_head_dim, ratio, s->n_past, f->max_blocks);
+        qw_op_qsa_select(c, qw_ref_at(f->mask, 0), qw_ref_at(f->qlist, 0), qw_ref_at(f->iscores, 0), rows,
+                         ratio, s->n_past, block_topk, s->max_ctx, f->max_blocks);
+    }
+    qw_cmd_sync(c);
+
+    const size_t layer = (size_t)KVH * s->max_ctx * hd;
+    uint16_t *hk = s->host_k + layer * fi, *hv = s->host_v + layer * fi;
+    qw_cpu_kv_write(hk, hv, qw_buf_contents(s->k), qw_buf_contents(s->v), rows, KVH, hd, s->max_ctx, s->n_past);
+    uint16_t *gk = qw_buf_contents(s->kcache), *gv = qw_buf_contents(s->vcache);
+    const size_t row_bytes = (size_t)hd * sizeof(uint16_t);
+
+    if (dense) {
+        /* Every position is visible, and they fit: the engine keeps
+         * kv_gpu_tokens above the budget.  The buffer is the cache's start. */
+        const int32_t n = s->n_past + rows;
+        for (int32_t h = 0; h < KVH; h++) {
+            memcpy(gk + (size_t)h * CAP * hd, hk + (size_t)h * s->max_ctx * hd, n * row_bytes);
+            memcpy(gv + (size_t)h * CAP * hd, hv + (size_t)h * s->max_ctx * hd, n * row_bytes);
+        }
+        qw_op_attn(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->q, 0), qw_ref_at(s->kcache, 0),
+                   qw_ref_at(s->vcache, 0), rows, cfg->num_attention_heads, KVH, hd, CAP, s->n_past, scale);
+        qw_op_mul_sigmoid(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->gate, 0), rows * sh->q_dim);
+        qw_encode_qlinear(c, &L->o_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->attn_out, 0), rows);
+        return;
+    }
+
+    const int32_t lc = qw_qsa_list_cap(block_topk, ratio);
+    uint32_t *list = qw_buf_contents(f->qlist);
+    for (int32_t g0 = 0; g0 < rows; ) {
+        /* Rows [g0, g1): as many as name no more than CAP positions between
+         * them.  One row always fits (lc <= CAP). */
+        f->kvh_epoch++;
+        int32_t n = 0, g1 = g0;
+        for (; g1 < rows; g1++) {
+            uint32_t *lr = list + (size_t)g1 * (1 + lc);
+            const int32_t cnt = (int32_t)lr[0];
+            int32_t fresh = 0;
+            for (int32_t j = 0; j < cnt; j++) fresh += f->kvh_at[lr[1 + j]] != f->kvh_epoch;
+            if (n + fresh > CAP && g1 > g0) break;
+            for (int32_t j = 0; j < cnt; j++) {
+                const uint32_t p = lr[1 + j];
+                if (f->kvh_at[p] != f->kvh_epoch) {
+                    f->kvh_at[p] = f->kvh_epoch;
+                    f->kvh_idx[p] = n;
+                    for (int32_t h = 0; h < KVH; h++) {
+                        memcpy(gk + ((size_t)h * CAP + n) * hd, hk + ((size_t)h * s->max_ctx + p) * hd, row_bytes);
+                        memcpy(gv + ((size_t)h * CAP + n) * hd, hv + ((size_t)h * s->max_ctx + p) * hd, row_bytes);
+                    }
+                    n++;
+                }
+                lr[1 + j] = (uint32_t)f->kvh_idx[p];
+            }
+        }
+        const size_t qo = (size_t)g0 * sh->q_dim * 4;
+        qw_op_attn_masked_gated(c, qw_ref_at(s->attn_out, qo), qw_ref_at(s->gate, qo), qw_ref_at(s->q, qo),
+                                qw_ref_at(s->kcache, 0), qw_ref_at(s->vcache, 0),
+                                qw_ref_at(f->qlist, (size_t)g0 * (1 + lc) * 4),
+                                g1 - g0, cfg->num_attention_heads, KVH, hd, CAP, s->n_past + g0, scale,
+                                block_topk, ratio);
+        g0 = g1;
+        /* The next group overwrites the buffer this one reads. */
+        if (g0 < rows) qw_cmd_sync(c);
+    }
+    qw_encode_qlinear(c, &L->o_proj, qw_ref_at(s->hn2, 0), qw_ref_at(s->attn_out, 0), rows);
+}
+
 /* Gated attention with QSA in front of it.  Mirrors qw_encode_attention_layer
  * up to the cache write; the indexer then decides what the query may see. */
 static void encode_qsa_layer(qwasar_session *s, qw_cmd c, const qw_layer *L, int32_t fi, int32_t rows) {
@@ -470,16 +584,19 @@ static void encode_qsa_layer(qwasar_session *s, qw_cmd c, const qw_layer *L, int
     qw_op_rope_partial(c, qw_ref_at(s->q, 0), qw_ref_at(s->positions, 0),
                        qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
                        rows, cfg->num_attention_heads, hd, cfg->rotary_dim);
-    qw_op_kv_write(c, qw_ref_at(s->kcache, kv_stride * fi * sizeof(uint16_t)),
-                   qw_ref_at(s->vcache, kv_stride * fi * sizeof(uint16_t)),
-                   qw_ref_at(s->k, 0), qw_ref_at(s->v, 0),
-                   rows, cfg->num_key_value_heads, hd, s->max_ctx, s->n_past);
+    const bool host = s->kv_gpu_tokens > 0;     /* the CPU writes the cache: encode_qsa_host */
+    if (!host)
+        qw_op_kv_write(c, qw_ref_at(s->kcache, kv_stride * fi * sizeof(uint16_t)),
+                       qw_ref_at(s->vcache, kv_stride * fi * sizeof(uint16_t)),
+                       qw_ref_at(s->k, 0), qw_ref_at(s->v, 0),
+                       rows, cfg->num_key_value_heads, hd, s->max_ctx, s->n_past);
     if (!dense)
         qw_op_rope_partial(c, iq, qw_ref_at(s->positions, 0),
                            qw_ref_at(s->rope_axis, 0), qw_ref_at(s->rope_inv_freq, 0),
                            rows, nq, d, cfg->rotary_dim);
     qw_cmd_parallel(c, false);
 
+    if (host) { encode_qsa_host(s, c, L, fi, rows, dense, iq, ipool); return; }
     if (dense) {
         /* The tiled kernel for a chunk, where there is one (qw_op_attn). */
         qw_op_attn(c, qw_ref_at(s->attn_out, 0), qw_ref_at(s->q, 0),

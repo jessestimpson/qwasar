@@ -73,7 +73,8 @@ class Server:
         self.home = home
         self.log = open(os.path.join(home, f"server-{self.port}.log"), "w")
         cmd = [BIN, "-m", MODEL, "--port", str(self.port), "--ctx", str(ctx),
-               "--state-dir", state_dir, "-v", *extra]
+               "--state-dir", state_dir, "-v", *extra,
+               *os.environ.get("QWASAR_TEST_SERVER_ARGS", "").split()]
         env = dict(os.environ, HOME=home)
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT, env=env)
         deadline = time.time() + float(os.environ.get("QWASAR_STARTUP_SECS", "600"))

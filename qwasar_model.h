@@ -468,6 +468,7 @@ bool qw_mrope_positions(const qw_config *c, const int32_t *tokens, int32_t n,
 const qw_vision  *qwasar_engine_vision(const qwasar_engine *e);
 int32_t qwasar_engine_context_size (const qwasar_engine *e);
 int32_t qwasar_engine_prefill_chunk(const qwasar_engine *e);
+int32_t qwasar_engine_kv_host_tokens(const qwasar_engine *e);
 
 /* Host pointer to a tensor's bytes.  Valid for mapped and materialized shards
  * alike, since both live in shared (CPU-visible) device memory. */

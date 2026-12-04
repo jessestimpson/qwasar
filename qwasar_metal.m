@@ -347,6 +347,31 @@ void qw_cmd_wait(qw_cmd c) {
     qw_cmd_release_flushed(c);
 }
 
+void qw_cmd_sync(qw_cmd c) {
+    if (!c || !c->cb) return;
+    qw_cmd_end_encoding(c);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)c->cb;
+        [cb commit];
+        [cb waitUntilCompleted];
+        for (int i = 0; i < c->n_flushed && !c->err[0]; i++) {
+            id<MTLCommandBuffer> fb = (__bridge id<MTLCommandBuffer>)c->flushed[i];
+            [fb waitUntilCompleted];
+            if ([fb error])
+                snprintf(c->err, sizeof c->err, "%s",
+                         [[[fb error] localizedDescription] UTF8String]);
+        }
+        if ([cb error] && !c->err[0])
+            snprintf(c->err, sizeof c->err, "%s",
+                     [[[cb error] localizedDescription] UTF8String]);
+        qw_cmd_release_flushed(c);
+        CFBridgingRelease((CFTypeRef)c->cb);
+        id<MTLCommandBuffer> nb = [g_queue commandBuffer];
+        c->cb  = (void *)CFBridgingRetain(nb);
+        c->enc = (void *)CFBridgingRetain(qw_new_encoder(nb, c->parallel > 0));
+    }
+}
+
 /* ---- residency -------------------------------------------------------------
  *
  * The weights are kept resident for as long as a model is loaded.  Between

@@ -306,6 +306,7 @@ struct qwasar_engine {
 
     int32_t context_size;      /* resolved from options and the model's limit */
     int32_t prefill_chunk;
+    int32_t kv_host_tokens;    /* 0: the KV cache is on the GPU */
 
     /* Tensors the loader made rather than found: (1+w) norms given their +1,
      * and small weights an MLX build quantises that the graph reads as BF16. */
@@ -2081,6 +2082,19 @@ qwasar_engine *qwasar_engine_load(const qwasar_options *opts, char *err, size_t 
     e->context_size = opts->context_size > 0 ? opts->context_size : 32768;
     if (e->context_size > e->config.max_position_embeddings)
         e->context_size = e->config.max_position_embeddings;
+    /* The host cache mode (qwasar_flash_graph.c).  The GPU buffer must hold
+     * the largest selection of one query: indexer_budget positions and one
+     * more block.  A buffer as large as the context has no use: the cache
+     * then stays on the GPU. */
+    if (opts->kv_host_tokens > 0) {
+        if (e->config.family != QW_FAMILY_QWEN4_EXP) {
+            qw_errf(err, errcap, "the host cache mode needs a Qwen4-family model");
+            goto fail;
+        }
+        const int32_t least = e->config.indexer_budget + e->config.indexer_compress_ratio;
+        e->kv_host_tokens = opts->kv_host_tokens > least ? opts->kv_host_tokens : least;
+        if (e->kv_host_tokens >= e->context_size) e->kv_host_tokens = 0;
+    }
     /* Flash-Next prefers long chunks: a chunk reads close to every expert's
      * weights once per layer whatever its length, so more tokens per chunk is
      * fewer reads per token -- measured on the M5 Max at 1.6K tokens, 325 t/s
@@ -2154,6 +2168,7 @@ const qw_mtp     *qwasar_engine_mtp(const qwasar_engine *e) { return &e->mtp; }
 const qw_vision  *qwasar_engine_vision(const qwasar_engine *e) { return &e->vision; }
 int32_t qwasar_engine_context_size (const qwasar_engine *e) { return e->context_size; }
 int32_t qwasar_engine_prefill_chunk(const qwasar_engine *e) { return e->prefill_chunk; }
+int32_t qwasar_engine_kv_host_tokens(const qwasar_engine *e) { return e->kv_host_tokens; }
 
 int32_t qwasar_vocab_size(const qwasar_engine *e) { return e->config.vocab_size; }
 

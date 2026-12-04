@@ -54,7 +54,11 @@ URL, Start/Stop, Port…, Model…, Memory for Context, Thinking for API Clients
 Start at Login, Open Server Log, and Quit. **Memory for Context** sets the share of the GPU memory limit
 that the server plans the context size for: 85% (the default), 90%, 92% or
 95%. A change restarts the server with `--reserve`. A larger share gives a
-longer context and leaves less memory for other programs. **Thinking for API Clients** sets whether the
+longer context and leaves less memory for other programs. **Long Context
+(Slower)** restarts the server with `--host-cache`: the attention cache moves
+to ordinary memory, the context is longer than the GPU memory limit allows,
+decode is 10–15% slower, and one session is live at a time. Only Qwen4
+35B-A3B and Flash-Next have this mode. **Thinking for API Clients** sets whether the
 OpenAI and Anthropic endpoints reason when a request does not say — off
 restarts the server with `--no-think`, and a request can still ask either
 way; the coding agent's own sessions choose for themselves. The server is a helper

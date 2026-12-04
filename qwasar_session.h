@@ -27,6 +27,13 @@ struct qwasar_session {
 
     /* Per-layer state, packed across layers of the same kind. */
     qw_buf kcache, vcache;   /* [n_full, kv_heads, max_ctx, head_dim] fp16 */
+    /* The host cache mode (kv_gpu_tokens > 0, qwasar_flash_graph.c).  The
+     * KV cache is host_k and host_v, in the layout above.  kcache and vcache
+     * are then [kv_heads, kv_gpu_tokens, head_dim]: the positions one
+     * attention step reads, copied from the host cache. */
+    uint16_t *host_k, *host_v;
+    size_t    host_bytes;    /* the mapped length of each */
+    int32_t   kv_gpu_tokens;
     qw_buf ssm_state;        /* [n_linear, hv, dv, dk] fp32 */
     qw_buf conv_state;       /* [n_linear, ksize-1, conv_dim] fp32 */
     int32_t *kind_index;     /* layer -> index among its own kind */

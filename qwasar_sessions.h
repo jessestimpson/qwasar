@@ -39,7 +39,9 @@ typedef struct {
     uint64_t physical;          /* hw.memsize */
     uint64_t working_set;       /* Metal's recommendedMaxWorkingSetSize */
     uint64_t weights;           /* bytes the GPU holds: every tensor but the engram rows */
-    uint64_t kv_per_token;      /* cache bytes a token costs, every cache included */
+    uint64_t kv_per_token;      /* GPU cache bytes a token costs, every cache included */
+    uint64_t host_per_token;    /* host memory a token costs: the KV cache in the host
+                                 * cache mode, else 0 */
     uint64_t fixed;             /* per-session bytes that do not grow with context */
     double   reserve;           /* fraction of the working set spent; 0.85 by default */
     int32_t  max_ctx;           /* the model's trained window */
@@ -50,8 +52,13 @@ typedef struct {
 
 /* Reads config.json and the shard headers under `model_path`; touches no
  * weights.  `working_set` 0 means ask Metal.  `reserve` is the fraction of
- * the working set to plan for, kept within 0.50 to 0.98; 0 means 0.85. */
-bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, qw_profile *out,
+ * the working set to plan for, kept within 0.50 to 0.98; 0 means 0.85.
+ * `host_tokens` > 0 plans for the host cache mode with that many positions
+ * on the GPU (qwasar_options.kv_host_tokens); out->host_per_token is 0 when
+ * the mode gives no larger context on this machine, and the caller then
+ * leaves the mode off. */
+bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, int32_t host_tokens,
+                       qw_profile *out,
                        char *err, size_t errcap);
 
 /* ---- the store ------------------------------------------------------------- */

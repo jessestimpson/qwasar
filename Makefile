@@ -211,6 +211,9 @@ test-api: qwasar-server
 test-api-toy: qwasar-server
 	QWASAR_TEST_MODEL=tests/fixtures/flashnext-tiny-q4 PYTHONPATH=tests \
 		python3 -m unittest -v test_session_api
+	QWASAR_TEST_MODEL=tests/fixtures/flashnext-tiny-q4 PYTHONPATH=tests \
+		QWASAR_TEST_SERVER_ARGS="--host-cache --host-cache-tokens 16" \
+		python3 -m unittest test_session_api
 
 # Benchmarks, kept out of `all`: tools/bench/sweep.py drives qwbench and
 # tempmon through a long unattended sweep; attnbench and fabench time the

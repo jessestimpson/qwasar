@@ -42,6 +42,9 @@ public struct ServerInfo: Decodable, Sendable {
         public var session_fixed_bytes: UInt64
         public var reserve: Double
         public var max_context: Int
+        /// Whether the KV cache is in host memory.  Absent from an older server.
+        public var host_cache: Bool?
+        public var host_bytes_per_token: UInt64?
         public var note: String?
     }
     public struct Counts: Decodable, Sendable {
@@ -70,7 +73,8 @@ public struct ServerInfo: Decodable, Sendable {
         return """
         \(model.name) · physical \(gb(profile.physical_bytes)) · Metal working set \(gb(profile.working_set_bytes)) \
         · reserve \(Int(profile.reserve * 100))%
-        weights \(gb(profile.weights_bytes)) · \(profile.kv_bytes_per_token / 1024) KB/token
+        weights \(gb(profile.weights_bytes)) · \(profile.kv_bytes_per_token / 1024) KB/token\
+        \(profile.host_cache == true ? " on the GPU · \((profile.host_bytes_per_token ?? 0) / 1024) KB/token in host memory" : "")
         → \(live_sessions) live session\(live_sessions == 1 ? "" : "s") at \(context) tokens
         """ + (profile.note.map { "\n\($0)" } ?? "")
     }

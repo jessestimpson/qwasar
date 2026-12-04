@@ -438,12 +438,91 @@ static void check_same_logits(const char *dir_a, const char *dir_b) {
     free(logits[0]); free(logits[1]);
 }
 
+/* The host cache mode gives the logits of the other mode, bit for bit, and
+ * the two modes read each other's checkpoints.  The toy model's budget is 8
+ * positions, so a 16-position GPU buffer splits a 32-row chunk into groups,
+ * and a 64-position buffer holds some chunks whole. */
+static void check_host_cache(const char *dir) {
+    enum { N = 200, PRE = 136, RUNS = 3 };
+    static const int host_tokens[RUNS] = { 0, 16, 64 };
+    int32_t tokens[N];
+    uint32_t x = 12345;
+    for (int i = 0; i < N; i++) { x = x * 1664525u + 1013904223u; tokens[i] = (int32_t)((x >> 8) % 250) + 3; }
+
+    float *logits[RUNS] = { NULL, NULL, NULL };
+    void *blob = NULL;              /* the previous run's checkpoint at PRE tokens */
+    size_t blob_len = 0;
+    int32_t vocab = 0;
+    for (int k = 0; k < RUNS; k++) {
+        char err[512] = "";
+        qwasar_options o = { .model_path = dir, .context_size = 256, .prefill_chunk = 32,
+                             .kv_host_tokens = host_tokens[k] };
+        qwasar_engine *e = qwasar_engine_load(&o, err, sizeof err);
+        CHECK(e != NULL, "load %s: %s", dir, err);
+        if (!e) continue;
+        CHECK(qwasar_engine_kv_host_tokens(e) == host_tokens[k], "host tokens %d, wanted %d",
+              qwasar_engine_kv_host_tokens(e), host_tokens[k]);
+        vocab = qwasar_engine_config(e)->vocab_size;
+        logits[k] = calloc((size_t)(N - PRE + 1) * vocab, sizeof(float));
+        qwasar_session *s = qwasar_session_new(e, err, sizeof err);
+        CHECK(s != NULL, "session: %s", err);
+        const float *lg = s ? qwasar_session_eval(s, tokens, PRE, err, sizeof err) : NULL;
+        CHECK(lg != NULL, "prefill with %d host tokens: %s", host_tokens[k], err);
+        if (lg) memcpy(logits[k], lg, (size_t)vocab * sizeof(float));
+
+        /* This run's checkpoint, and the previous run's read here. */
+        const size_t len = s ? qw_session_state_bytes(s, PRE) : 0;
+        void *mine = malloc(len ? len : 1);
+        CHECK(s && qw_session_pack(s, mine, len), "pack with %d host tokens", host_tokens[k]);
+        if (k > 0) CHECK(len == blob_len, "checkpoint is %zu bytes, the other mode's is %zu", len, blob_len);
+        if (blob && len == blob_len) {
+            CHECK(memcmp(mine, blob, len) == 0, "the checkpoint differs from the other mode's");
+            qwasar_session *r = qwasar_session_new(e, err, sizeof err);
+            CHECK(r && qw_session_unpack(r, blob, blob_len, tokens, PRE), "unpack the other mode's checkpoint");
+            const float *rl = r ? qwasar_session_eval(r, tokens + PRE, 1, err, sizeof err) : NULL;
+            CHECK(rl != NULL, "eval after unpack: %s", err);
+            if (rl) memcpy(logits[k] + vocab, rl, (size_t)vocab * sizeof(float));   /* checked below */
+            qwasar_session_free(r);
+        }
+        free(blob);
+        blob = mine;
+        blob_len = len;
+
+        for (int32_t t = PRE; lg && t < N; t++) {
+            lg = qwasar_session_eval(s, tokens + t, 1, err, sizeof err);
+            CHECK(lg != NULL, "decode %d with %d host tokens: %s", t, host_tokens[k], err);
+            if (!lg) break;
+            /* Row 1 holds the restored session's logits where there is one:
+             * the two must agree before this session's replace them. */
+            if (t == PRE && k > 0)
+                CHECK(memcmp(logits[k] + vocab, lg, (size_t)vocab * sizeof(float)) == 0,
+                      "a session restored from the other mode's checkpoint decodes differently");
+            memcpy(logits[k] + (size_t)(t - PRE + 1) * vocab, lg, (size_t)vocab * sizeof(float));
+        }
+        qwasar_session_free(s);
+        qwasar_engine_free(e);
+    }
+    free(blob);
+    for (int k = 1; k < RUNS; k++) {
+        if (!logits[0] || !logits[k]) continue;
+        float md = 0.0f;
+        for (size_t i = 0; i < (size_t)(N - PRE + 1) * vocab; i++)
+            if (fabsf(logits[0][i] - logits[k][i]) > md) md = fabsf(logits[0][i] - logits[k][i]);
+        printf("== %s host cache, %d positions on the GPU: logits max |diff| %.2e over %d steps\n",
+               dir, host_tokens[k], md, N - PRE + 1);
+        CHECK(md == 0.0f, "the host cache mode with %d positions differs by %.3e", host_tokens[k], md);
+    }
+    for (int k = 0; k < RUNS; k++) free(logits[k]);
+}
+
 int main(void) {
     check_memory_guard();
     check_fixture("tests/fixtures/flashnext-tiny-q4", "tests/fixtures/flashnext-tiny-q4", false, false);
     check_fixture("tests/fixtures/flashnext-tiny-mlx", "tests/fixtures/flashnext-tiny-mlx", true, false);
     check_fixture("tests/fixtures/qwen4-tiny-mlx", "tests/fixtures/flashnext-tiny-mlx", true, true);
     check_same_logits("tests/fixtures/flashnext-tiny-mlx", "tests/fixtures/qwen4-tiny-mlx");
+    check_host_cache("tests/fixtures/qwen4-tiny-mlx");
+    check_host_cache("tests/fixtures/flashnext-tiny-q4");
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("flashnext: all checks pass\n");
     return 0;

@@ -1380,6 +1380,11 @@ static void usage(FILE *out) {
         "                      same arithmetic; 1 on a 32 GB machine)\n"
         "      --reserve <f>   fraction of the GPU memory limit to plan the context\n"
         "                      and the live sessions for, 0.50 to 0.98 (default 0.85)\n"
+        "      --host-cache    keep the KV cache in host memory, for a context the GPU\n"
+        "                      memory limit cannot hold (Qwen4 family; one live\n"
+        "                      session; decode is 10-15%% slower)\n"
+        "      --host-cache-tokens <n>  positions of the KV cache on the GPU in that\n"
+        "                      mode (default 65536; the tests set a small number)\n"
         "      --state-dir <d> where sessions live (default\n"
         "                      ~/Library/Application Support/Qwasar; $QWASAR_STATE)\n"
         "      --token <t>     require Authorization: Bearer <t> on every request\n"
@@ -1447,6 +1452,8 @@ int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int port = 8080;
     double reserve = 0;         /* 0: the profile's default */
+    bool host_cache = false;
+    int host_tokens = QWASAR_KV_HOST_TOKENS;
     bool cors = false;
     bool exit_on_eof = false;
 
@@ -1458,6 +1465,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ctx") && i + 1 < argc) so.ctx = atoi(argv[++i]);
         else if (!strcmp(a, "--live") && i + 1 < argc) so.live = atoi(argv[++i]);
         else if (!strcmp(a, "--reserve") && i + 1 < argc) reserve = atof(argv[++i]);
+        else if (!strcmp(a, "--host-cache")) host_cache = true;
+        else if (!strcmp(a, "--host-cache-tokens") && i + 1 < argc) host_tokens = atoi(argv[++i]);
         else if (!strcmp(a, "--state-dir") && i + 1 < argc) so.state_dir = argv[++i];
         else if (!strcmp(a, "--token") && i + 1 < argc) g_token = argv[++i];
         else if (!strcmp(a, "--max-tokens") && i + 1 < argc) sv.max_tokens = atoi(argv[++i]);
@@ -1489,11 +1498,17 @@ int main(int argc, char **argv) {
     /* The profile first: context is fixed when the engine loads, and the
      * profile is what decides it (API.md §4.1). */
     qw_profile prof;
-    if (!qw_profile_derive(opts.model_path, 0, reserve, &prof, err, sizeof err)) {
+    /* A context set by hand that fits the GPU buffer of the host cache mode
+     * leaves the mode nothing to do: the engine keeps the cache on the GPU,
+     * and the profile is derived for that. */
+    if (host_cache && so.ctx > 0 && so.ctx <= host_tokens) host_cache = false;
+    if (!qw_profile_derive(opts.model_path, 0, reserve, host_cache ? host_tokens : 0, &prof, err, sizeof err)) {
         fprintf(stderr, "qwasar-server: %s\n", err);
         return 1;
     }
     opts.context_size = so.ctx > 0 ? so.ctx : prof.ctx;
+    if (prof.host_per_token) opts.kv_host_tokens = host_tokens;
+    if (prof.note[0]) qw_log("%s", prof.note);
     opts.verbose = sv.verbose;
     qw_log("loading %s", opts.model_path);
     const double t_load = qw_now();

@@ -60,6 +60,9 @@ void   qw_cmd_wait(qw_cmd c);     /* submit and block until done */
  * starts on it while the CPU encodes the rest.  qw_cmd_wait waits for all of
  * it and reports the first error of any. */
 void   qw_cmd_flush(qw_cmd c);
+/* Submits the work encoded so far, blocks until it is done, and leaves the
+ * command open for more.  The CPU may then read and write the buffers. */
+void   qw_cmd_sync(qw_cmd c);
 /* Between qw_cmd_parallel(c, true) and (c, false) the dispatches encoded may
  * run at the same time: the caller vouches that none reads what another
  * writes.  Outside, each dispatch sees everything before it.  Nests. */

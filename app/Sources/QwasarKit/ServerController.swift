@@ -91,6 +91,16 @@ public final class ServerController {
         set { UserDefaults.standard.set(newValue ?? 0, forKey: "serverReserve") }
     }
 
+    /// Whether the server keeps the KV cache in host memory (`--host-cache`).
+    /// The mode gives a longer context than the GPU memory limit holds.
+    /// Decode is 10-15% slower and one session is live at a time.  The
+    /// server leaves the mode off for a model of another family and on a
+    /// machine where the mode gives no longer context.  Off by default.
+    public var longContext: Bool {
+        get { UserDefaults.standard.bool(forKey: "serverHostCache") }
+        set { UserDefaults.standard.set(newValue, forKey: "serverHostCache") }
+    }
+
     /// Whether the OpenAI and Anthropic endpoints reason by default (off is
     /// `--no-think`; a request can still ask either way).  The app's own
     /// sessions choose for themselves when they open, so this is for other
@@ -168,6 +178,7 @@ public final class ServerController {
         if let c = contextOverride { args += ["--ctx", String(c)] }
         if let l = liveSessionsOverride { args += ["--live", String(l)] }
         if let r = memoryReserve { args += ["--reserve", String(format: "%.2f", r)] }
+        if longContext { args.append("--host-cache") }
         if !apiThinking { args.append("--no-think") }
         p.arguments = args
         let pipe = Pipe()

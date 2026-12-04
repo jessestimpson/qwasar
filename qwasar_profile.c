@@ -93,7 +93,8 @@ static int32_t context_fitting(double budget, int sessions, uint64_t fixed,
     return stepped < ceiling ? stepped : ceiling;
 }
 
-bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, qw_profile *p,
+bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, int32_t host_tokens,
+                       qw_profile *p,
                        char *err, size_t errcap) {
     memset(p, 0, sizeof *p);
     char path[1300];
@@ -117,6 +118,15 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, double rese
                   && qj_int_or(&d, text, "num_hidden_layers", 0) == 40;
     const bool flash = moe || !strncmp(type, "qwen4_exp", 9);
     snprintf(p->family, sizeof p->family, "%s", flash ? "qwen4_exp" : "qwen3_5");
+    /* The KV cache of a token: full-attention layers x KV heads x head dim
+     * x (K+V) x fp16.  The host cache mode moves it to host memory. */
+    const int64_t interval = qj_int_or(&d, text, "full_attention_interval", 4);
+    const uint64_t kv_token = (uint64_t)(qj_int_or(&d, text, "num_hidden_layers", 0) / (interval > 0 ? interval : 4))
+                            * (uint64_t)qj_int_or(&d, text, "num_key_value_heads", 0)
+                            * (uint64_t)qj_int_or(&d, text, "head_dim", 0) * 4;
+    const uint64_t kv_gpu_buffer = (uint64_t)qj_int_or(&d, text, "num_key_value_heads", 0)
+                                 * (uint64_t)(host_tokens > 0 ? host_tokens : 0)
+                                 * (uint64_t)qj_int_or(&d, text, "head_dim", 0) * 4;
     p->max_ctx = (int32_t)qj_int_or(&d, text, "max_position_embeddings", 262144);
     if (p->max_ctx <= 0) p->max_ctx = 262144;
     qj_free(&d);
@@ -174,6 +184,31 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, double rese
         snprintf(p->note, sizeof p->note,
                  "this machine cannot hold the weights and a usable session at once");
         return true;
+    }
+
+    /* The host cache mode.  The GPU budget is charged for a token without
+     * its KV cache, and for the one buffer of host_tokens positions.  The whole of a token is charged to the machine's memory,
+     * less 8 GB kept for the system and other programs.  One live session.
+     * The mode stays off where it gives no context past the GPU buffer. */
+    if (host_tokens > 0 && flash && kv_token > 0 && kv_token < p->kv_per_token) {
+        const uint64_t gpu_token = p->kv_per_token - kv_token;
+        const uint64_t fixed = p->fixed + kv_gpu_buffer;
+        const double machine = (double)p->physical - 8e9 - (double)p->weights;
+        const int32_t by_gpu = context_fitting(for_sessions, 1, fixed, p->max_ctx, gpu_token);
+        const int32_t by_ram = context_fitting(machine, 1, fixed, p->max_ctx, p->kv_per_token);
+        const int32_t ctx = by_gpu < by_ram ? by_gpu : by_ram;
+        if (ctx > host_tokens) {
+            p->kv_per_token = gpu_token;
+            p->host_per_token = kv_token;
+            p->fixed = fixed;
+            p->ctx = ctx;
+            p->live = 1;
+            return true;
+        }
+        snprintf(p->note, sizeof p->note,
+                 "the host cache mode gives no larger context on this machine; it is off");
+    } else if (host_tokens > 0) {
+        snprintf(p->note, sizeof p->note, "the host cache mode needs a Qwen4-family model; it is off");
     }
 
     /* Context first, then live sessions -- and another live session only

@@ -28,6 +28,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let modelMenu = NSMenu()
     private let memoryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let memoryMenu = NSMenu()
+    private let longContextItem = NSMenuItem(title: "Long Context (Slower)", action: #selector(toggleLongContext),
+                                             keyEquivalent: "")
     private let thinkingItem = NSMenuItem(title: "Thinking for API Clients", action: #selector(toggleThinking),
                                           keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -50,7 +52,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         statusLine.isEnabled = false
-        for i in [agentItem, copyItem, toggleItem, portItem, thinkingItem, loginItem] { i.target = self }
+        for i in [agentItem, copyItem, toggleItem, portItem, longContextItem, thinkingItem, loginItem] { i.target = self }
         modelMenu.autoenablesItems = false
         modelItem.submenu = modelMenu
         menu.addItem(statusLine)
@@ -62,6 +64,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(modelItem)
         memoryItem.submenu = memoryMenu
         menu.addItem(memoryItem)
+        menu.addItem(longContextItem)
         menu.addItem(thinkingItem)
         menu.addItem(withTitle: "Open Server Log", action: #selector(openLog), keyEquivalent: "l").target = self
         menu.addItem(loginItem)
@@ -129,6 +132,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         portItem.title = "Port: \(port)…"
         renderModels()
         renderMemory()
+        renderLongContext()
         thinkingItem.state = server.apiThinking ? .on : .off
         thinkingItem.toolTip = "Whether the OpenAI and Anthropic endpoints reason before they answer "
                              + "when a request does not say (off starts the server with --no-think).  "
@@ -270,6 +274,35 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             entry.state = choice == current ? .on : .off
             memoryMenu.addItem(entry)
         }
+    }
+
+    /// "Long Context (Slower)": the server's host cache mode.  Only the
+    /// Qwen4 family has it.  Toggling it restarts the server.
+    private func renderLongContext() {
+        let server = state.server
+        let family = state.modelPath.flatMap(ModelCatalog.family(of:))
+        let supported = family == .qwen4A3B || family == .flashNext
+        longContextItem.state = server.longContext && supported ? .on : .off
+        longContextItem.isEnabled = supported
+        var tip = "Keeps the attention cache in ordinary memory, so the context can be longer than "
+                + "the GPU memory limit allows.  Decode is 10–15% slower and one session is live at "
+                + "a time.  "
+        if !supported { tip += "Only Qwen4 35B-A3B and Flash-Next have this mode.  " }
+        if let info = state.serverInfo {
+            tip += "The context is \(info.context) tokens now"
+                + (info.profile.host_cache == true ? ", with the mode on.  "
+                   : server.longContext && supported ? "; the server left the mode off (see the server log).  "
+                   : ".  ")
+        }
+        if server.isRunning { tip += "Changing it restarts the server." }
+        longContextItem.toolTip = tip
+    }
+
+    @objc private func toggleLongContext() {
+        let server = state.server
+        server.longContext.toggle()
+        if server.isRunning || state.pendingServerStart { state.requestServerRestart() }
+        render()
     }
 
     @objc private func selectMemory(_ sender: NSMenuItem) {

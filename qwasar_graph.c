@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static void qw_gerrf(char *err, size_t cap, const char *fmt, ...) {
     if (!err || !cap) return;
@@ -82,8 +83,30 @@ static bool qw_alloc_all(qwasar_session *s, char *err, size_t errcap) {
      * the resident set still tracks how much context is actually used. */
     const size_t kv_per_layer = (size_t)c->num_key_value_heads * s->max_ctx
                               * c->head_dim * sizeof(uint16_t);
-    if (!s->kcache) s->kcache = qw_buf_alloc(kv_per_layer * sh->n_full_attn_layers);
-    if (!s->vcache) s->vcache = qw_buf_alloc(kv_per_layer * sh->n_full_attn_layers);
+    if (s->kv_gpu_tokens > 0) {
+        /* The host cache mode.  Anonymous mappings commit a page when it is
+         * first written, as a shared buffer does. */
+        const size_t gpu = (size_t)c->num_key_value_heads * s->kv_gpu_tokens
+                         * c->head_dim * sizeof(uint16_t);
+        if (!s->kcache) s->kcache = qw_buf_alloc(gpu);
+        if (!s->vcache) s->vcache = qw_buf_alloc(gpu);
+        if (!s->host_k) {
+            s->host_bytes = kv_per_layer * sh->n_full_attn_layers;
+            void *k = mmap(NULL, s->host_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            void *v = mmap(NULL, s->host_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (k == MAP_FAILED || v == MAP_FAILED) {
+                if (k != MAP_FAILED) munmap(k, s->host_bytes);
+                if (v != MAP_FAILED) munmap(v, s->host_bytes);
+                qw_gerrf(err, errcap, "cannot map the host cache for %d tokens of context", s->max_ctx);
+                return false;
+            }
+            s->host_k = k;
+            s->host_v = v;
+        }
+    } else {
+        if (!s->kcache) s->kcache = qw_buf_alloc(kv_per_layer * sh->n_full_attn_layers);
+        if (!s->vcache) s->vcache = qw_buf_alloc(kv_per_layer * sh->n_full_attn_layers);
+    }
 
     const size_t ssm_per_layer = (size_t)c->linear_num_value_heads
                                * c->linear_value_head_dim * c->linear_key_head_dim * 4;
@@ -153,6 +176,7 @@ static bool qw_session_init(qwasar_session *s, qwasar_engine *e, char *err, size
     s->shape = qwasar_engine_shape(e);
     s->max_ctx  = qwasar_engine_context_size(e);
     s->max_rows = qwasar_engine_prefill_chunk(e);
+    s->kv_gpu_tokens = qwasar_engine_kv_host_tokens(e);
     s->n_past   = 0;
 
     s->kind_index = calloc((size_t)s->cfg->num_hidden_layers, sizeof *s->kind_index);
@@ -197,6 +221,8 @@ static void qw_session_release(qwasar_session *s) {
     };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) qw_buf_free(*all[i]);
     qw_flash_state_free(s->flash);
+    if (s->host_k) munmap(s->host_k, s->host_bytes);
+    if (s->host_v) munmap(s->host_v, s->host_bytes);
     qw_buf_free(s->capture);
     free(s->capture_layers);
     free(s->history);
@@ -236,6 +262,8 @@ bool qwasar_session_reset(qwasar_session *s, char *err, size_t errcap) {
     QW_KEEP(mtp_positions); QW_KEEP(mtp_embed); QW_KEEP(mtp_fused); QW_KEEP(mtp_h);
     QW_KEEP(mtp_out); QW_KEEP(mtp_logits);
     QW_KEEP(history);
+    QW_KEEP(host_k); QW_KEEP(host_v);
+    s->host_bytes = old.host_bytes;
 #undef QW_KEEP
     struct qw_flash_state *flash = old.flash;
     old.flash = NULL;
@@ -329,8 +357,8 @@ bool qw_session_pack(const qwasar_session *s, void *dst, size_t cap) {
     const size_t head_stride = (size_t)s->max_ctx * row;
     const size_t layer_stride = (size_t)c->num_key_value_heads * head_stride;
 
-    const char *kc = qw_buf_contents(s->kcache);
-    const char *vc = qw_buf_contents(s->vcache);
+    const char *kc = s->host_k ? (const char *)s->host_k : qw_buf_contents(s->kcache);
+    const char *vc = s->host_v ? (const char *)s->host_v : qw_buf_contents(s->vcache);
     for (int32_t l = 0; l < sh->n_full_attn_layers; l++)
         for (int32_t h = 0; h < c->num_key_value_heads; h++) {
             const size_t off = (size_t)l * layer_stride + (size_t)h * head_stride;
@@ -364,8 +392,8 @@ bool qw_session_unpack(qwasar_session *s, const void *src, size_t len,
     const size_t head_stride = (size_t)s->max_ctx * row;
     const size_t layer_stride = (size_t)c->num_key_value_heads * head_stride;
 
-    char *kc = qw_buf_contents(s->kcache);
-    char *vc = qw_buf_contents(s->vcache);
+    char *kc = s->host_k ? (char *)s->host_k : qw_buf_contents(s->kcache);
+    char *vc = s->host_v ? (char *)s->host_v : qw_buf_contents(s->vcache);
     for (int32_t l = 0; l < sh->n_full_attn_layers; l++)
         for (int32_t h = 0; h < c->num_key_value_heads; h++) {
             const size_t off = (size_t)l * layer_stride + (size_t)h * head_stride;

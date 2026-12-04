@@ -345,6 +345,56 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 | A 67,944-token prompt in a 73,728-token context | prefill 184.3 t/s, decode 30.3 t/s; the first function name of the text is recalled |
 | Prefill at `--chunk` 512, 1024 (default), 2048, 4096 | 231.2, 247.6, 258.3, 249.4 t/s |
 
+### Host cache mode
+
+The host cache mode gives a context longer than the GPU memory limit holds.
+`qwasar --host-cache`, `qwasar-server --host-cache` and the menu item Long
+Context (Slower) of Qwasar.app turn the mode on. The mode is off by default.
+
+Metal counts every buffer that a command binds against the GPU memory
+limit. The KV cache is 20,480 of the 28,928 bytes that a token of context
+costs on the GPU. In the host cache mode the KV cache is in host memory.
+The GPU holds one buffer of 65,536 positions (134 MB). Each attention step
+copies the positions that the sparse attention selected into the buffer.
+The attention kernels are the kernels of the default mode.
+
+The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
+
+| Measurement | Default mode | Host cache mode |
+|---|---|---|
+| Context the server chooses | 73,728 tokens | 188,416 tokens |
+| GPU memory per token | 28,928 bytes | 8,448 bytes |
+| Host memory per token | 0 bytes | 20,480 bytes |
+| 4,527-token prompt | prefill 247.1 t/s, decode 33.2 t/s | prefill 225.8 t/s, decode 29.7 t/s |
+| 67,944-token prompt | prefill 184.3 t/s, decode 30.3 t/s | prefill 184.0 t/s (prototype) |
+| 157,978-token prompt | does not fit | prefill 127.9 t/s, decode 20.2 t/s; peak memory footprint 19.8 GB |
+
+Verification of the mode:
+
+| Check | Result |
+|---|---|
+| Logits against the default mode on two toy checkpoints, with 16 and 64 positions on the GPU, 65 steps (`tests/test_flashnext`) | identical |
+| A checkpoint of one mode against the checkpoint of the other mode, and a session restored from it | bytes identical; logits identical |
+| The Session API suite on the toy checkpoint in the mode (`make test-api-toy`) | 28 tests: 26 pass, 2 skipped |
+| `make test-api` on the released weights in the mode | 136 tests: 126 pass, 10 skipped |
+| The 157,978-token prompt | the first function name of the text is recalled; the last function of the text is described |
+
+Limitations of the mode:
+
+* The mode is for the Qwen4 family (Qwen4 35B-A3B and Flash-Next). The
+  server leaves the mode off for another model.
+* One session is live at a time.
+* The server charges the host memory against the physical memory less 8 GB.
+  The 8 GB figure is not tuned.
+* The Session API tests on the released weights set a 4,096-token context.
+  The server leaves the mode off at that size. The OpenAI and Anthropic
+  tests run in the mode.
+* The mode is not run on an M5 Max. The M5 Max uses other attention
+  kernels. The kernels take the same position lists.
+* The mode is not run with Flash-Next weights.
+* The menu item is not operated by hand. The app builds and the app tests
+  pass.
+
 ### Limitations
 
 * The engine output is not compared with a reference implementation on the

@@ -34,6 +34,9 @@ static void usage(FILE *out) {
         "                        default ./qwasar-model, or $QWASAR_MODEL\n"
         "  -c, --context <n>     context size in tokens (default 32768)\n"
         "      --chunk <n>       prefill tokens per forward pass (default 256)\n"
+        "      --host-cache      keep the KV cache in host memory, for a context the GPU\n"
+        "                        memory limit cannot hold (Qwen4 family; decode is\n"
+        "                        10-15%% slower)\n"
         "      --image <path>    an image to look at (jpeg, png, bmp, gif)\n"
         "      --video <path>    a video to watch, sampled at 2 frames a second\n"
         "      --mtp <dir>       multi-token-prediction draft head directory\n"
@@ -135,6 +138,8 @@ int main(int argc, char **argv) {
             opts.model_path = argv[++i];
         } else if ((!strcmp(a, "-c") || !strcmp(a, "--context")) && i + 1 < argc) {
             opts.context_size = atoi(argv[++i]);
+        } else if (!strcmp(a, "--host-cache")) {
+            opts.kv_host_tokens = QWASAR_KV_HOST_TOKENS;
         } else if (!strcmp(a, "--chunk") && i + 1 < argc) {
             opts.prefill_chunk = atoi(argv[++i]);
         } else if (!strcmp(a, "--mtp") && i + 1 < argc) {
