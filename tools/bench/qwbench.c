@@ -11,9 +11,12 @@
  * With QWASAR_PROFILE=1 the prefill's GPU time by section goes to stderr,
  * per token; QWBENCH_PROF_LAST=n counts only the chunks that finish the last
  * n tokens, so a long prompt shows what a chunk costs at its depth.
- * QWBENCH_CTX=n sizes the session's context past what N needs. */
+ * QWBENCH_CTX=n sizes the session's context past what N needs.
+ * QWBENCH_HOST=n runs the host cache mode with n positions on the GPU
+ * (qwasar_options.kv_host_tokens; the Qwen4 family only). */
 #include "qwasar.h"
 #include "qwasar_gpu.h"
+#include "qwasar_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +60,8 @@ int main(int argc, char **argv) {
     const char *xv = getenv("QWBENCH_CTX");
     qwasar_options opts = { .model_path = model,
                             .context_size = xv && atoi(xv) > N + D ? atoi(xv) : N + D + 64,
-                            .prefill_chunk = cv ? atoi(cv) : 0 };
+                            .prefill_chunk = cv ? atoi(cv) : 0,
+                            .kv_host_tokens = getenv("QWBENCH_HOST") ? atoi(getenv("QWBENCH_HOST")) : 0 };
     qwasar_engine *e = qwasar_engine_load(&opts, err, sizeof err);
     if (!e) { printf("{\"n\": %d, \"error\": \"load: %s\"}\n", N, err); return 3; }
     qwasar_session *s = qwasar_session_new(e, err, sizeof err);
@@ -94,7 +98,10 @@ int main(int argc, char **argv) {
     }
     const double t_dc1 = now();
 
-    printf("{\"n\": %d, \"d\": %d, \"load_s\": %.3f, \"t_prefill\": [%.3f, %.3f], \"t_decode\": [%.3f, %.3f], "
+    /* The host cache mode's buffer in use: 0 where the engine left the mode
+     * off, as it does for a context the buffer holds whole. */
+    printf("{\"host_tokens\": %d, ", qwasar_engine_kv_host_tokens(e));
+    printf("\"n\": %d, \"d\": %d, \"load_s\": %.3f, \"t_prefill\": [%.3f, %.3f], \"t_decode\": [%.3f, %.3f], "
            "\"prefill_tps\": %.3f, \"decode_tps\": %.3f, \"chunks\": [",
            N, D, load_s, t_pf0, t_pf1, t_dc0, t_dc1, N / (t_pf1 - t_pf0), D / (t_dc1 - t_dc0));
     for (int32_t i = 0; i < p.n; i++)

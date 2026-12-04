@@ -58,7 +58,7 @@ What to expect, by machine, on prompts of up to 4K tokens:
 |---|---|---|---|---|
 | 16–24 GB | fits; not yet measured | — | — | — |
 | M4 MacBook Air, 32 GB | fits; not yet measured | prefill ~31–43 t/s, decode ~5–6 t/s (~8 with the draft head) | prefill ~247 t/s, decode ~35 t/s | — |
-| M5 Max, 128 GB | prefill ~2,100 t/s, decode ~88 t/s | prefill ~670 t/s, decode ~26 t/s | fits; not yet measured | prefill ~1,200 t/s, decode ~60–66 t/s |
+| M5 Max, 128 GB | prefill ~2,100 t/s, decode ~88 t/s | prefill ~670 t/s, decode ~26 t/s | prefill ~2,640 t/s, decode ~117 t/s | prefill ~1,200 t/s, decode ~60–66 t/s |
 
 Decode on a dense model is bound by memory bandwidth — the 27B reads all of
 its 14.95 GB of weights for every token — so it scales with the machine's
@@ -84,7 +84,8 @@ memory.
   Its context is sized to what the machine holds beside the weights.
 * **Qwen4 35B-A3B (MoE)** if you have a 32 GB Mac or larger and want the
   Flash-Next architecture at a size that fits. It decodes ~35 tokens a
-  second on an M4. Text only. See [Qwen4 35B-A3B](#qwen4-35b-a3b) for what
+  second on an M4 and ~117 on an M5 Max, the fastest of the four there.
+  Text only. See [Qwen4 35B-A3B](#qwen4-35b-a3b) for what
   is verified and what is not.
 * **Flash-Next (MoE)** if you have a 128 GB Mac. ~60 tokens a second on an
   M5 Max, the full 262K window, and a 32K-token budget per step — the model the
@@ -290,9 +291,10 @@ How each number was measured, and what is behind it, is in
 
 ## On an M5 Max
 
-**MacBook Pro, Apple M5 Max**, 128 GB, 2026-10-12: each point a fresh
-process that prefills exactly N tokens, then decodes 128 greedy tokens at
-that depth, started from a cooled die; medians of two runs.
+**MacBook Pro, Apple M5 Max**, 128 GB, 2026-10-12 (Qwen4 35B-A3B
+2026-12-04): each point a fresh process that prefills exactly N tokens, then
+decodes 128 greedy tokens at that depth, started from a cooled die; medians
+of two runs.
 
 | Model | N | Prefill | Decode |
 |---|---:|---:|---:|
@@ -305,6 +307,9 @@ that depth, started from a cooled die; medians of two runs.
 | Qwen3.8 Flash-Next | 4,096 | 1,199 t/s | 65.8 t/s |
 | | 16,384 | 1,056 t/s | 58.1 t/s |
 | | 32,768 | 954 t/s | 57.3 t/s |
+| Qwen4 35B-A3B | 4,096 | 2,641 t/s | 117.2 t/s |
+| | 16,384 | 2,401 t/s | 116.2 t/s |
+| | 32,768 | 2,105 t/s | 111.8 t/s |
 
 The M5's GPU has matrix units that only Metal 4 tensor ops reach; on an M5 the
 engine takes kernels built for them, which took prefill at 4K from 247 to 639
@@ -355,6 +360,8 @@ The HTTP API also accepts `high` for this model.
 | Plain-text tokenization, against the `tokenizers` library | 44 cases, token ids identical |
 | The released weights, M4, 32 GB: questions with each reasoning effort, Chinese and emoji input and output, recall of the first and last function names of a 4,551-token C file | answers correct |
 | `make test-api` on the released weights, M4, 32 GB | 136 tests: 126 pass, 10 skipped (9 need the `openai` or `anthropic` package, 1 depends on the model output) |
+| `make test-api` on the released weights, M5 Max, 128 GB | 136 tests: 126 pass, 10 skipped |
+| `tests/test_chat_qwen4` with the released `tokenizer.json`, M5 Max | token ids identical |
 
 ### Performance
 
@@ -371,6 +378,25 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 | The same 4,527-token prompt on Qwen3.8 27B (4,516 tokens) | prefill 53.8 t/s, decode 6.25 t/s |
 | A 67,944-token prompt in a 73,728-token context | prefill 184.3 t/s, decode 30.3 t/s; the first function name of the text is recalled |
 | Prefill at `--chunk` 512, 1024 (default), 2048, 4096 | 231.2, 247.6, 258.3, 249.4 t/s |
+
+The released weights, MacBook Pro, M5 Max, 128 GB, 2026-12-04:
+`tools/bench/sweep.py`, each point a fresh process that prefills exactly N
+tokens of this repository's sources in 1,024-token chunks, then decodes 128
+greedy tokens at that depth, started from a die cooled to 42 C; medians of
+two runs.
+
+| N | Prefill | Decode |
+|---:|---:|---:|
+| 4,096 | 2,641 t/s | 117.2 t/s |
+| 16,384 | 2,401 t/s | 116.2 t/s |
+| 32,768 | 2,105 t/s | 111.8 t/s |
+| 65,536 | 1,713 t/s | 107.6 t/s |
+| 131,072 | 1,294 t/s | 101.3 t/s |
+
+| Measurement | Result |
+|---|---|
+| Load until ready | 1.8–2.1 s |
+| Context the server chooses at the default `--reserve` | 1,048,576 tokens (the whole window), 2 live sessions |
 
 ### Host cache mode
 
@@ -396,14 +422,35 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 | 67,944-token prompt | prefill 184.3 t/s, decode 30.3 t/s | prefill 184.0 t/s (prototype) |
 | 157,978-token prompt | does not fit | prefill 127.9 t/s, decode 20.2 t/s; peak memory footprint 19.8 GB |
 
+The released weights, MacBook Pro, M5 Max, 128 GB, 2026-12-04, measured as
+in [Performance](#performance-1): a 196,608-token context and 65,536
+positions on the GPU (the engine turns the mode off for a context that the
+buffer holds whole); medians of two runs.
+
+| N | Default mode | Host cache mode |
+|---:|---|---|
+| 4,096 | prefill 2,641 t/s, decode 117.2 t/s | prefill 2,709 t/s, decode 83.5 t/s |
+| 16,384 | prefill 2,401 t/s, decode 116.2 t/s | prefill 2,282 t/s, decode 80.8 t/s |
+| 32,768 | prefill 2,105 t/s, decode 111.8 t/s | prefill 2,006 t/s, decode 78.6 t/s |
+| 65,536 | prefill 1,713 t/s, decode 107.6 t/s | prefill 1,597 t/s, decode 74.9 t/s |
+| 131,072 | prefill 1,294 t/s, decode 101.3 t/s | prefill 1,198 t/s, decode 72.5 t/s |
+
+On the M5 Max decode in the mode is ~30% slower at every depth, against
+10–15% on the M4. The added time is about the same on both machines, ~3.4 ms
+a token, so it is a larger share of the M5's faster step. The likely source
+is the wait in each of the 10 sparse attention layers while the CPU copies
+the selected positions (qw_cmd_sync); this is not profiled. On the 128 GB
+M5 Max the mode gives no longer context: the server chooses the whole
+window in either mode, with one live session in the mode against two.
+
 Verification of the mode:
 
 | Check | Result |
 |---|---|
-| Logits against the default mode on two toy checkpoints, with 16 and 64 positions on the GPU, 65 steps (`tests/test_flashnext`) | identical |
+| Logits against the default mode on two toy checkpoints, with 16 and 64 positions on the GPU, 65 steps (`tests/test_flashnext`), M4 and M5 Max | identical |
 | A checkpoint of one mode against the checkpoint of the other mode, and a session restored from it | bytes identical; logits identical |
 | The Session API suite on the toy checkpoint in the mode (`make test-api-toy`) | 28 tests: 26 pass, 2 skipped |
-| `make test-api` on the released weights in the mode | 136 tests: 126 pass, 10 skipped |
+| `make test-api` on the released weights in the mode | 136 tests: 126 pass, 10 skipped, on the M4 and on the M5 Max |
 | The 157,978-token prompt | the first function name of the text is recalled; the last function of the text is described |
 
 Limitations of the mode:
@@ -419,8 +466,10 @@ Limitations of the mode:
 * The Session API tests on the released weights set a 4,096-token context.
   The server leaves the mode off at that size. The OpenAI and Anthropic
   tests run in the mode.
-* The mode is not run on an M5 Max. The M5 Max uses other attention
-  kernels. The kernels take the same position lists.
+* On an M5 the sparse attention picks its kernel by the row count of a
+  step, and the two kernels round differently. A group of rows in the mode
+  takes the kernel of its whole chunk, so the outputs match the default
+  mode bit for bit.
 * The mode is not run with Flash-Next weights.
 * The menu item is not operated by hand. The app builds and the app tests
   pass.
@@ -430,12 +479,14 @@ Limitations of the mode:
 * The engine output is not compared with a reference implementation on the
   released weights. No MLX build of the reference is installed on the test
   machine.
-* The rates are measured on one machine (M4, 32 GB).
+* The rates are measured on two machines (M4, 32 GB; M5 Max, 128 GB).
 * The contexts at `--reserve` 0.90, 0.92 and 0.95 are the sizes the server
   chooses. No session has been filled at those sizes.
 * The full window of 1,048,576 tokens is not tested. On the 32 GB M4 a
   session of that size fails at the first forward pass with a Metal
-  out-of-memory error. A 262,144-token session runs.
+  out-of-memory error. A 262,144-token session runs. On the M5 Max the
+  server chooses the whole window; no session there has been filled past
+  131,072 tokens.
 * `qwasar` (the command-line tool) uses a 32,768-token context unless `-c`
   sets one. Only `qwasar-server` sizes the context to the machine.
 * With reasoning off (`--no-think`), the model answers some prompts with an

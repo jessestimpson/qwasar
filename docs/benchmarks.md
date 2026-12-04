@@ -46,6 +46,14 @@ Flash-Next at 32K 399 → 944. The 27B's decode at 4K, 26 t/s, is at the
 bandwidth roof: 14.95 GB of weights a token. Earlier GPUs keep the kernels
 tuned for the M4.
 
+Qwen4 35B-A3B was measured the same way on 2026-12-04, at 4K to 128K, in
+the default mode and in the host cache mode (`QWBENCH_HOST=65536` with
+`QWBENCH_CTX=196608`). The context matters there: the engine turns the mode
+off for a context that its GPU buffer holds whole, and qwbench sizes the
+context to N + D + 64 unless `QWBENCH_CTX` says otherwise, so a sweep of the
+mode below 64K without it measures the default mode. qwbench prints the
+buffer in use as `host_tokens`, 0 where the mode is off.
+
 The 9B has not yet been measured on a 16 GB Mac, where the memory bandwidth —
 and so the decode rate — is several times lower. Against the mlx-lm reference
 its per-layer error matches the 27B's (0.5% after the first layer), and

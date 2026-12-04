@@ -140,7 +140,7 @@ def summarize():
         by.setdefault(r["n"], []).append(r)
     out = [f"# qwasar sweep: {os.path.basename(MODEL)}", "",
            f"Updated {time.strftime('%Y-%m-%d %H:%M')}.  Each point is a fresh process: prefill exactly N",
-           f"tokens of real text (256-token chunks), then {DECODE} greedy decode tokens at that depth.",
+           f"tokens of real text (chunks of {os.environ.get('QWBENCH_CHUNK') or 'the engine default'}), then {DECODE} greedy decode tokens at that depth.",
            "Medians over repetitions; temperatures are the maxima seen (C), die = SoC.", "",
            "| N | reps | prefill t/s | decode t/s | max die, prefill | max die, decode | max battery | thermal state |",
            "|---:|---:|---:|---:|---:|---:|---:|---:|"]
