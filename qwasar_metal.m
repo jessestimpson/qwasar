@@ -2102,9 +2102,12 @@ static bool qw_attn_masked_split(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw
  * threadgroup per (row, kv head) reads each selected key and value once for
  * all the query heads that share it.  On an M5, for steps of QW_AM_MIN_ROWS
  * rows or more -- a token's step is only kv_heads threadgroups -- unless
- * QWASAR_ATTN_MASKED=simd.  Returns false, encoding nothing, otherwise. */
+ * QWASAR_ATTN_MASKED=simd.  Returns false, encoding nothing, otherwise.
+ * `step_rows` is the step's whole row count, which picks the kernel: the two
+ * round differently, and a step dispatched in parts (the host cache mode)
+ * must give what it gives whole. */
 static bool qw_attn_masked_tensor(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw_ref kcache, qw_ref vcache,
-                                  qw_ref list, int32_t rows, int32_t q_heads, int32_t kv_heads,
+                                  qw_ref list, int32_t rows, int32_t step_rows, int32_t q_heads, int32_t kv_heads,
                                   int32_t max_ctx, int32_t base_pos, float scale,
                                   int32_t block_topk, int32_t ratio) {
     static int on = -1;
@@ -2113,7 +2116,7 @@ static bool qw_attn_masked_tensor(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, q
         on = v && !strcmp(v, "simd") ? 0 : v && !strcmp(v, "tensor") ? 1 : qw_gpu_has_matrix_units();
     }
     if (!on || kv_heads <= 0 || q_heads % kv_heads || q_heads / kv_heads > QW_AM_BQ) return false;
-    if (rows < QW_AM_MIN_ROWS)
+    if (step_rows < QW_AM_MIN_ROWS)
         return qw_attn_masked_split(c, out, gate, q, kcache, vcache, list, rows, q_heads, kv_heads,
                                     max_ctx, scale, block_topk, ratio);
     id<MTLComputePipelineState> ps = qw_tmm_pipeline(@"qw_attn_masked_tensor");
@@ -2184,11 +2187,19 @@ void qw_op_attn_masked(qw_cmd c, qw_ref out, qw_ref q, qw_ref kcache, qw_ref vca
 void qw_op_attn_masked_gated(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw_ref kcache, qw_ref vcache,
                              qw_ref list, int32_t rows, int32_t q_heads, int32_t kv_heads, int32_t head_dim,
                              int32_t max_ctx, int32_t base_pos, float scale, int32_t block_topk, int32_t ratio) {
+    qw_op_attn_masked_gated_part(c, out, gate, q, kcache, vcache, list, rows, rows, q_heads, kv_heads,
+                                 head_dim, max_ctx, base_pos, scale, block_topk, ratio);
+}
+
+void qw_op_attn_masked_gated_part(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw_ref kcache, qw_ref vcache,
+                                  qw_ref list, int32_t rows, int32_t step_rows, int32_t q_heads,
+                                  int32_t kv_heads, int32_t head_dim, int32_t max_ctx, int32_t base_pos,
+                                  float scale, int32_t block_topk, int32_t ratio) {
     if (head_dim != 256) {
         fprintf(stderr, "qwasar: attention head_dim %d unsupported (kernel is built for 256)\n", head_dim);
         return;
     }
-    if (qw_attn_masked_tensor(c, out, gate, q, kcache, vcache, list, rows, q_heads, kv_heads,
+    if (qw_attn_masked_tensor(c, out, gate, q, kcache, vcache, list, rows, step_rows, q_heads, kv_heads,
                               max_ctx, base_pos, scale, block_topk, ratio)) return;
     QW_BEGIN("qw_attn_masked")
     qw_set(enc, q, 0); qw_set(enc, kcache, 1); qw_set(enc, vcache, 2); qw_set(enc, out, 3); qw_set(enc, list, 4);

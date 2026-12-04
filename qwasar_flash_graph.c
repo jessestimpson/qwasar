@@ -437,8 +437,9 @@ static void encode_ple(qwasar_session *s, qw_cmd c, const qw_ple *P, int32_t row
  * When the lists of a chunk name more positions than the buffer holds, the
  * rows are taken in groups, with a qw_cmd_sync between groups.
  *
- * The kernels and the order of each list are those of the other mode, so
- * the outputs are identical.  Measured on Qwen4 35B-A3B, M4, 32 GB: decode
+ * The kernels and the order of each list are those of the other mode -- a
+ * group takes the kernel its whole chunk would (qw_op_attn_masked_gated_part)
+ * -- so the outputs are identical.  Measured on Qwen4 35B-A3B, M4, 32 GB: decode
  * is 10-15% slower; prefill is 8% slower at 4.5K tokens and equal at 68K. */
 static void encode_qsa_host(qwasar_session *s, qw_cmd c, const qw_layer *L, int32_t fi, int32_t rows,
                             bool dense, qw_ref iq, qw_ref ipool) {
@@ -505,11 +506,11 @@ static void encode_qsa_host(qwasar_session *s, qw_cmd c, const qw_layer *L, int3
             }
         }
         const size_t qo = (size_t)g0 * sh->q_dim * 4;
-        qw_op_attn_masked_gated(c, qw_ref_at(s->attn_out, qo), qw_ref_at(s->gate, qo), qw_ref_at(s->q, qo),
-                                qw_ref_at(s->kcache, 0), qw_ref_at(s->vcache, 0),
-                                qw_ref_at(f->qlist, (size_t)g0 * (1 + lc) * 4),
-                                g1 - g0, cfg->num_attention_heads, KVH, hd, CAP, s->n_past + g0, scale,
-                                block_topk, ratio);
+        qw_op_attn_masked_gated_part(c, qw_ref_at(s->attn_out, qo), qw_ref_at(s->gate, qo), qw_ref_at(s->q, qo),
+                                     qw_ref_at(s->kcache, 0), qw_ref_at(s->vcache, 0),
+                                     qw_ref_at(f->qlist, (size_t)g0 * (1 + lc) * 4),
+                                     g1 - g0, rows, cfg->num_attention_heads, KVH, hd, CAP, s->n_past + g0,
+                                     scale, block_topk, ratio);
         g0 = g1;
         /* The next group overwrites the buffer this one reads. */
         if (g0 < rows) qw_cmd_sync(c);

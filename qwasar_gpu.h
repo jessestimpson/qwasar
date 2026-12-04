@@ -714,6 +714,13 @@ void qw_op_attn_masked(qw_cmd c, qw_ref out, qw_ref q, qw_ref kcache, qw_ref vca
 void qw_op_attn_masked_gated(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw_ref kcache, qw_ref vcache,
                              qw_ref list, int32_t rows, int32_t q_heads, int32_t kv_heads, int32_t head_dim,
                              int32_t max_ctx, int32_t base_pos, float scale, int32_t block_topk, int32_t ratio);
+/* The same for rows of a step of `step_rows` dispatched in parts: the kernel
+ * is the one the whole step takes, so the parts give its output bit for bit
+ * (the host cache mode's groups). */
+void qw_op_attn_masked_gated_part(qw_cmd c, qw_ref out, qw_ref gate, qw_ref q, qw_ref kcache, qw_ref vcache,
+                                  qw_ref list, int32_t rows, int32_t step_rows, int32_t q_heads,
+                                  int32_t kv_heads, int32_t head_dim, int32_t max_ctx, int32_t base_pos,
+                                  float scale, int32_t block_topk, int32_t ratio);
 /* PLE: the per-stream gate, and the dilated depthwise conv (kernel 4, dilation 3). */
 void qw_op_ple_gate(qw_cmd c, qw_ref gv, qw_ref keyn, qw_ref qn, qw_ref value,
                     int32_t rows, int32_t H, int32_t S);
