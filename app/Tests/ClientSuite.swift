@@ -112,6 +112,18 @@ enum ClientSuite {
         f += TestMain.check(ModelCatalog.family(of: folder("flash", ["model_type": "qwen4_exp",
                                                                     "quantization": ["bits": 4, "group_size": 32]])) == .flashNext,
                             "qwen4_exp is Flash-Next")
+        let q64 = ["bits": 4, "group_size": 64]
+        f += TestMain.check(ModelCatalog.family(of: folder("qwen4", ["model_type": "qwen4_moe", "quantization": q64,
+                                                                    "text_config": ["hidden_size": 2048]])) == .qwen4A3B,
+                            "qwen4_moe at width 2048 is Qwen4 35B-A3B")
+        f += TestMain.check(ModelCatalog.family(of: folder("qwen4-text", ["model_type": "qwen4_moe_text", "quantization": q64,
+                                                                         "hidden_size": 2048])) == .qwen4A3B,
+                            "a text-only qwen4_moe config keeps the width at the root")
+        f += TestMain.check(ModelCatalog.family(of: folder("qwen4-other", ["model_type": "qwen4_moe", "quantization": q64,
+                                                                          "text_config": ["hidden_size": 4096]])) == nil,
+                            "a qwen4_moe at an untested width is not offered")
+        f += TestMain.check(ModelFamily(modelID: "qwen4-35b-a3b") == .qwen4A3B,
+                            "the server's id for Qwen4 35B-A3B maps back to it")
         f += TestMain.check(ModelFamily(modelID: "qwen3.5-9b") == .nineB,
                             "the server's id for the 9B maps back to it")
         f += TestMain.check(ModelFamily.allCases.first == .nineB, "the Model menu lists smallest first")

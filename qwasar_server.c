@@ -809,10 +809,14 @@ static void handle_completion(server *sv, conn *c, const qj_doc *d, bool anthrop
         .continue_final_message = prefill,
     };
     char rerr[256];
+    /* "high" is a level of Qwen4's, which the engine's "medium" renders
+     * (qwasar_chat_is_qwen4); for Qwen3.8 it is not a level and is ignored. */
+    const bool qwen4_chat = qwasar_chat_is_qwen4(qw_store_tokenizer(sv->st));
     if (qj_str_copy(d, root, "reasoning_effort", rerr, sizeof rerr)
-        && (!strcmp(rerr, "low") || !strcmp(rerr, "medium") || !strcmp(rerr, "xhigh")))
+        && (!strcmp(rerr, "low") || !strcmp(rerr, "medium") || !strcmp(rerr, "xhigh")
+            || (qwen4_chat && !strcmp(rerr, "high"))))
         chat.reasoning_effort = !strcmp(rerr, "low") ? "low"
-                              : !strcmp(rerr, "medium") ? "medium" : "xhigh";
+                              : !strcmp(rerr, "xhigh") ? "xhigh" : "medium";
 
     char err[512] = "";
     int32_t n_prompt = 0;
@@ -1363,7 +1367,7 @@ static void *signal_watch(void *arg) {
 static void usage(FILE *out) {
     fprintf(out,
         "qwasar-server -- the Session API, and OpenAI and Anthropic compatible\n"
-        "                 endpoints, for Qwen3.8 27B and Flash-Next\n"
+        "                 endpoints, for Qwen3.8 27B, Flash-Next and Qwen4 35B-A3B\n"
         "\n"
         "usage: qwasar-server [-m <model-dir>] [options]\n"
         "\n"

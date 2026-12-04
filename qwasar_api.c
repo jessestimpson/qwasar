@@ -112,7 +112,11 @@ static void handle_open(qw_store *st, conn *c, const qj_doc *d) {
     const bool thinking = qj_bool_or(d, root, "thinking", true);
     char effort[16] = "";
     if (!qj_str_copy(d, root, "effort", effort, sizeof effort)) snprintf(effort, sizeof effort, "xhigh");
-    if (!strcmp(effort, "high")) snprintf(effort, sizeof effort, "xhigh");
+    /* "high" is a level of Qwen4's, which the engine's "medium" renders
+     * (qwasar_chat_is_qwen4); Qwen3.8 has no high, and takes it as xhigh. */
+    if (!strcmp(effort, "high"))
+        snprintf(effort, sizeof effort, "%s",
+                 qwasar_chat_is_qwen4(qw_store_tokenizer(st)) ? "medium" : "xhigh");
     str meta = { 0 };
     const qj_node *md = qj_get(d, root, "metadata");
     if (md && md->type == QJ_OBJECT) str_node(&meta, d, md);

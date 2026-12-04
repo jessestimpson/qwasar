@@ -679,7 +679,7 @@ class Streaming(Case):
 
     def test_non_ascii_deltas_are_whole_characters(self):
         prompt = [{"role": "user", "content":
-                   "Repeat exactly, nothing else: 你好世界 🌧️🐙🎉 naïve café"}]
+                   "Echo the following text back to me verbatim.\n\n你好世界 🌧️🐙🎉 naïve café"}]
         status, _, events = messages_stream(messages=prompt, **FAST)
         self.assertOk(status, events)
         streamed = text_of(self.assertStream(events))

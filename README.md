@@ -1,7 +1,8 @@
 # qwasar
 
-A small native inference engine for **Qwen3.8 27B** and **Qwen3.8
-Flash-Next** on macOS Metal — and, for 16 GB Macs, **Qwen3.5 9B** — written
+A small native inference engine for **Qwen3.8 27B**, **Qwen3.8
+Flash-Next** and **Qwen4 35B-A3B** on macOS Metal — and, for 16 GB Macs,
+**Qwen3.5 9B** — written
 in C (with Objective-C only where Metal requires it). It runs one model family, end to end: weight loading, tokenizer,
 chat template, Metal kernels, KV and recurrent state, a disk cache, an HTTP
 server, a terminal coding agent, and a native macOS app.
@@ -43,21 +44,21 @@ an LLM about details of the project instead of reading top to bottom.
 
 # Which model, on which Mac?
 
-| | Qwen3.5 9B | Qwen3.8 27B | Qwen3.8 Flash-Next |
-|---|---|---|---|
-| Architecture | dense, 32 layers | dense, 64 layers | MoE, 125B total / 6B active, 48 layers |
-| On disk (4-bit MLX) | ~6 GB | ~16 GB | ~111 GB |
-| Held in memory | ~6 GB (~8 GB with a 32K context) | ~16 GB | ~80 GB (the engram table stays on disk) |
-| Smallest Mac | 16 GB | 32 GB | 128 GB |
-| Download | `./download_model.sh 9b` | `./download_model.sh 27b` | `./download_model.sh flash-next` |
+| | Qwen3.5 9B | Qwen3.8 27B | Qwen4 35B-A3B | Qwen3.8 Flash-Next |
+|---|---|---|---|---|
+| Architecture | dense, 32 layers | dense, 64 layers | MoE, 35B total / 3B active, 40 layers | MoE, 125B total / 6B active, 48 layers |
+| On disk (4-bit MLX) | ~6 GB | ~16 GB | ~31 GB | ~111 GB |
+| Held in memory | ~6 GB (~8 GB with a 32K context) | ~16 GB | ~18 GB (the engram table, ~11 GB, stays on disk) | ~80 GB (the engram table stays on disk) |
+| Smallest Mac | 16 GB | 32 GB | 32 GB | 128 GB |
+| Download | `./download_model.sh 9b` | `./download_model.sh 27b` | `./download_model.sh 35b-a3b` | `./download_model.sh flash-next` |
 
 What to expect, by machine, on prompts of up to 4K tokens:
 
-| Mac | Qwen3.5 9B | Qwen3.8 27B | Qwen3.8 Flash-Next |
-|---|---|---|---|
-| 16–24 GB | fits; not yet measured | — | — |
-| M4 MacBook Air, 32 GB | fits; not yet measured | prefill ~31–43 t/s, decode ~5–6 t/s (~8 with the draft head) | — |
-| M5 Max, 128 GB | prefill ~2,100 t/s, decode ~88 t/s | prefill ~670 t/s, decode ~26 t/s | prefill ~1,200 t/s, decode ~60–66 t/s |
+| Mac | Qwen3.5 9B | Qwen3.8 27B | Qwen4 35B-A3B | Qwen3.8 Flash-Next |
+|---|---|---|---|---|
+| 16–24 GB | fits; not yet measured | — | — | — |
+| M4 MacBook Air, 32 GB | fits; not yet measured | prefill ~31–43 t/s, decode ~5–6 t/s (~8 with the draft head) | prefill ~247 t/s, decode ~35 t/s | — |
+| M5 Max, 128 GB | prefill ~2,100 t/s, decode ~88 t/s | prefill ~670 t/s, decode ~26 t/s | fits; not yet measured | prefill ~1,200 t/s, decode ~60–66 t/s |
 
 Decode on a dense model is bound by memory bandwidth — the 27B reads all of
 its 14.95 GB of weights for every token — so it scales with the machine's
@@ -66,7 +67,7 @@ four layers are recurrent, with a fixed-size state, so only a quarter pay
 per-token KV cache (64 KB a token for the 27B, 2 GB at 32K). The 27B's M4
 figures predate its October 2026 kernels; see [Performance](#performance).
 
-All three run from the same binaries; you choose by which weights you
+All four run from the same binaries; you choose by which weights you
 download, and can keep several and switch. Not sure? Run
 `./download_model.sh` with no arguments and it suggests one for your Mac's
 memory.
@@ -81,6 +82,10 @@ memory.
   including images and video, but at ~6 tokens a second on an M4 a long
   agent task is something you leave running (an M5 Max decodes it at ~26).
   Its context is sized to what the machine holds beside the weights.
+* **Qwen4 35B-A3B (MoE)** if you have a 32 GB Mac or larger and want the
+  Flash-Next architecture at a size that fits. It decodes ~35 tokens a
+  second on an M4. Text only. See [Qwen4 35B-A3B](#qwen4-35b-a3b) for what
+  is verified and what is not.
 * **Flash-Next (MoE)** if you have a 128 GB Mac. ~60 tokens a second on an
   M5 Max, the full 262K window, and a 32K-token budget per step — the model the
   agent is at its best on. It takes ~80 GB of memory while it runs, so on a
@@ -98,8 +103,8 @@ memory.
   run on a 16 GB machine. macOS 14 or later.
 * Xcode command line tools — `cc`, `swiftc`, Foundation, and Metal. Not the
   Metal Toolchain: kernels are embedded as source and compiled at startup.
-* Free memory for the model — ~6 GB for the 9B, ~16 GB for the 27B, ~80 GB
-  for Flash-Next — plus a few GB for cache and context. The engine checks before it maps
+* Free memory for the model — ~6 GB for the 9B, ~16 GB for the 27B, ~18 GB
+  for Qwen4 35B-A3B, ~80 GB for Flash-Next — plus a few GB for cache and context. The engine checks before it maps
   anything, and refuses a model that does not fit in the memory free at the
   time rather than squeezing the machine into swap.
 
@@ -113,15 +118,15 @@ suggests a model, with the command to fetch it:
 ```
 
 Or name one — **`9b`** (about 6 GB, for a 16 GB Mac), **`27b`** (about
-16 GB, for a 32 GB Mac), or **`flash-next`** (about 111 GB, for a 128 GB
-Mac):
+16 GB, for a 32 GB Mac), **`35b-a3b`** (about 31 GB, for a 32 GB Mac), or
+**`flash-next`** (about 111 GB, for a 128 GB Mac):
 
 ```
 ./download_model.sh 27b
 ```
 
 Each target links `./qwasar-<target>` beside the binaries: `./qwasar-9b`,
-`./qwasar-27b`, `./qwasar-flash-next`. The binaries use `./qwasar-model` when
+`./qwasar-27b`, `./qwasar-35b-a3b`, `./qwasar-flash-next`. The binaries use `./qwasar-model` when
 `-m` is absent; the first model you download becomes it, and `--default`
 moves it to another (`./download_model.sh flash-next --default`). Otherwise
 pass one explicitly (`-m ./qwasar-27b`). `27b-mtp` adds the 27B's optional
@@ -139,7 +144,9 @@ them).
 LM Studio or Hugging Face copy works as is. Point at it with `-m <dir>`, set
 `QWASAR_MODEL`, or symlink it to `./qwasar-model`. It must be **4-bit MLX
 affine**: group 64 for the 27B (lmstudio-community's conversion) and the 9B
-(mlx-community's), group 32 for Flash-Next (mlx-community's). Other formats
+(mlx-community's), group 32 for Flash-Next (mlx-community's), group 64 for
+Qwen4 35B-A3B (mlx-community's `Qwen4-35B-A3B-4bit-text`, made with mlx-lm).
+Other formats
 — FP8, GGUF, BF16, 6- and 8-bit — will not load (PLAN.md §1.2). The other
 small Qwen3.5 models (4B, 2B, 0.8B) share the 9B's format but are untested.
 
@@ -218,6 +225,7 @@ commands, and the rest.
 ./qwasar -p "..." --show-think     # print the reasoning block too
 ./qwasar -p "..." --no-think       # skip reasoning entirely
 ./qwasar -p "..." --effort low     # xhigh (default) | medium | low
+                                   # (Qwen4 35B-A3B: medium renders as "high")
 ./qwasar --info                    # device, shards, architecture, memory
 ```
 
@@ -274,6 +282,90 @@ that depth, started from a cooled die; medians of two runs.
 The M5's GPU has matrix units that only Metal 4 tensor ops reach; on an M5 the
 engine takes kernels built for them, which took prefill at 4K from 247 to 639
 t/s on the 27B, 849 to 2,017 on the 9B, and 512 to 1,180 on Flash-Next.
+
+## Qwen4 35B-A3B
+
+Qwen4 35B-A3B (`model_type` `qwen4_moe`) has the architecture of Flash-Next
+(`qwen4_exp`) at other dimensions. The engine runs it with the Flash-Next
+forward pass and reads mlx-community's `Qwen4-35B-A3B-4bit-text` build as
+published.
+
+### Differences from Flash-Next that the engine handles
+
+| Item | Flash-Next (mlx-vlm build) | Qwen4 35B-A3B (mlx-lm build) |
+|---|---|---|
+| Tensor names | `language_model.model.*` | `model.*`, `lm_head.*` |
+| Injection weights | `block_inject_weight` tensor | last 4 rows of `input_mix_weight_down` |
+| Engram table | equal row shards of one padded table | one table per n-gram head, no padding |
+| Router | 8-bit | BF16 |
+| Quantisation group | 32 | 64 |
+| `tokenizer.json` merges | pairs | strings |
+| Chat template | Qwen3.8 | Qwen4 |
+
+### Chat template
+
+The engine renders the chat template of Qwen4 for this model. The reasoning
+efforts of Qwen4 are `xhigh`, `high`, `low` and `off`. The effort levels of
+the engine map to them as follows.
+
+| Engine setting | Qwen4 effort |
+|---|---|
+| `--effort xhigh` (default) | `xhigh` |
+| `--effort medium` | `high` |
+| `--effort low` | `low` |
+| `--no-think` | `off` |
+
+The HTTP API also accepts `high` for this model.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| A toy checkpoint in the mlx-lm layout, against the same weights in the mlx-vlm layout (`tests/test_flashnext`) | logits identical on the CPU reference; Metal within the Flash-Next tolerance |
+| The tensor headers of the published build (2,271 tensors), with zero-filled weights | every tensor binds; the engram head sizes equal the sizes derived from `config.json` |
+| A forward pass at the model's dimensions with zero-filled weights, M4, 32 GB | a 3,000-token prefill and decode complete; the memory check asks for 22.2 GB |
+| The chat template, against the model's `chat_template.jinja` through transformers (`tests/test_chat_qwen4`) | 13 conversations, token ids identical |
+| Plain-text tokenization, against the `tokenizers` library | 44 cases, token ids identical |
+| The released weights, M4, 32 GB: questions with each reasoning effort, Chinese and emoji input and output, recall of the first and last function names of a 4,551-token C file | answers correct |
+| `make test-api` on the released weights, M4, 32 GB | 136 tests: 126 pass, 10 skipped (9 need the `openai` or `anthropic` package, 1 depends on the model output) |
+
+### Performance
+
+The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
+
+| Measurement | Result |
+|---|---|
+| Load until ready | 10–13 s |
+| Prefill, 4,551-token prompt | 246.6 t/s |
+| Prefill, 37-token prompt | ~105 t/s |
+| Decode | 35–36 t/s |
+| Memory the engine checks for | 22.2 GB |
+| Context the server chooses | 57,344 tokens, 1 live session |
+| The same 4,527-token prompt on Qwen3.8 27B (4,516 tokens) | prefill 53.8 t/s, decode 6.25 t/s |
+| Prefill at `--chunk` 512, 1024 (default), 2048, 4096 | 231.2, 247.6, 258.3, 249.4 t/s |
+
+### Limitations
+
+* The engine output is not compared with a reference implementation on the
+  released weights. No MLX build of the reference is installed on the test
+  machine.
+* The rates are measured on one machine (M4, 32 GB) and on prompts of up to
+  4,551 tokens.
+* The full window of 1,048,576 tokens is not tested. On the 32 GB M4 a
+  session of that size fails at the first forward pass with a Metal
+  out-of-memory error. A 262,144-token session runs.
+* `qwasar` (the command-line tool) uses a 32,768-token context unless `-c`
+  sets one. Only `qwasar-server` sizes the context to the machine.
+* With reasoning off (`--no-think`), the model answers some prompts with an
+  unrelated reply or with text that reads as reasoning. Example: "Repeat
+  exactly, nothing else: 你好世界 🌧️🐙🎉 naïve café". The same prompt at
+  `--effort low` returns the text exactly.
+* Images and video are refused. The engine does not run the vision tower of
+  this family, for Flash-Next either.
+* The MTP draft head is not supported for this family. The text build does
+  not include one.
+* The template of Qwen4 orders tool results by `tool_call_id`. The engine
+  renders tool results in the order given.
 
 ## Flash-Next against mlx-vlm
 

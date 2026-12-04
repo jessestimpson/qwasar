@@ -118,7 +118,7 @@ QWASAR_TEST_MTP ?= $(HOME)/.cache/qwasar/mtp/Qwen3.8-27B-MTP-bf16
 TESTS := tests/test_json tests/test_toolcall tests/test_sample tests/test_tokenizer tests/test_qmv tests/test_tmm tests/test_ops \
          tests/test_gdn tests/test_attn tests/test_kvstore tests/test_mtp tests/test_verify tests/test_vision tests/test_forward \
          tests/test_select tests/test_tui tests/test_flashnext tests/test_sparse tests/test_tokenizer_marks \
-         tests/test_flashnext_real
+         tests/test_flashnext_real tests/test_chat_qwen4
 
 tests/test_flashnext: tests/test_flashnext.c $(CORE_OBJS) qwasar.h qwasar_gpu.h qwasar_model.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_flashnext.c $(CORE_OBJS) $(LDLIBS)
@@ -134,6 +134,11 @@ tests/test_sparse: tests/test_sparse.c $(CORE_OBJS) qwasar.h qwasar_gpu.h qwasar
 QWASAR_TEST_FLASHNEXT ?=
 tests/test_flashnext_real: tests/test_flashnext_real.c $(CORE_OBJS) qwasar.h qwasar_model.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_flashnext_real.c $(CORE_OBJS) $(LDLIBS)
+
+# Needs Qwen4 35B-A3B's config.json and tokenizer.json: set QWASAR_TEST_QWEN4
+# to the model directory.  Skips without.
+tests/test_chat_qwen4: tests/test_chat_qwen4.c qwasar_tokenizer.o qwasar_json.o qwasar.h qwasar_json.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_chat_qwen4.c qwasar_tokenizer.o qwasar_json.o
 
 tests/test_tui: tests/test_tui.c qwasar_tui.o linenoise.o qwasar_tui.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_tui.c qwasar_tui.o linenoise.o $(LDLIBS)
@@ -189,7 +194,8 @@ test: $(TESTS)
 	@for t in $(TESTS); do echo "== $$t"; \
 		QWASAR_TEST_MODEL="$(QWASAR_TEST_MODEL)" \
 		QWASAR_TEST_MTP="$(QWASAR_TEST_MTP)" \
-		QWASAR_TEST_FLASHNEXT="$(QWASAR_TEST_FLASHNEXT)" ./$$t || exit 1; done
+		QWASAR_TEST_FLASHNEXT="$(QWASAR_TEST_FLASHNEXT)" \
+		QWASAR_TEST_QWEN4="$(QWASAR_TEST_QWEN4)" ./$$t || exit 1; done
 
 # Integration tests for the HTTP API: starts ./qwasar-server on a free port
 # and checks it against the OpenAI and Anthropic specs, one server for both.

@@ -229,6 +229,11 @@ extension AppState {
                     return "error: the 27B has not been set up here; give its folder's path"
                 }
                 path = p
+            case "35b-a3b", "qwen4", "qwen4-35b-a3b":
+                guard let p = ModelLibrary.path(for: .qwen4A3B) else {
+                    return "error: Qwen4 35B-A3B has not been set up here; give its folder's path"
+                }
+                path = p
             case "9b", "qwen3.5-9b":
                 guard let p = ModelLibrary.path(for: .nineB) else {
                     return "error: the 9B has not been set up here; give its folder's path"

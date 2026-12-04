@@ -942,7 +942,8 @@ static const float *force_call(qw_store *st, qw_sess *s, bool after_think, const
     if (name) { str_puts(&tail, name); str_puts(&tail, ">\n"); }
 
     int32_t n_lead = 0, n_tail = 0;
-    int32_t *lead = after_think ? qwasar_encode(st->tok, "\n\n", &n_lead) : NULL;
+    const char *think_gap = qwasar_chat_think_gap(st->tok);
+    int32_t *lead = after_think && *think_gap ? qwasar_encode(st->tok, think_gap, &n_lead) : NULL;
     int32_t *tl = qwasar_encode(st->tok, tail.p, &n_tail);
     int32_t *ids = malloc(sizeof *ids * (size_t)(n_lead + 1 + n_tail));
     const float *logits = NULL;
@@ -982,10 +983,11 @@ static const float *cap_thinking(qw_store *st, qw_sess *s, int32_t think_close, 
         "based on the thinking directly now.\n";
     int32_t n_note = 0, n_gap = 0;
     int32_t *nt = qwasar_encode(st->tok, note, &n_note);
-    int32_t *gap = qwasar_encode(st->tok, "\n\n", &n_gap);
+    const char *think_gap = qwasar_chat_think_gap(st->tok);
+    int32_t *gap = *think_gap ? qwasar_encode(st->tok, think_gap, &n_gap) : NULL;
     int32_t *ids = malloc(sizeof *ids * (size_t)(n_note + 1 + n_gap));
     const float *logits = NULL;
-    if (ids && nt && gap) {
+    if (ids && nt && (gap || !*think_gap)) {
         int32_t n = 0;
         for (int32_t i = 0; i < n_note; i++) ids[n++] = nt[i];
         ids[n++] = think_close;

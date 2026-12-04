@@ -13,6 +13,16 @@
  *                       the format of mlx-community's Flash-Next build.  Held
  *                       to mlx-vlm run on those same files.
  *
+ *   qwen4-tiny-mlx      mlx-lm's layout, the format of mlx-community's Qwen4
+ *                       35B-A3B builds (tools/qwen4_mlx_toy.py, from
+ *                       flashnext-tiny-mlx): model_type qwen4_moe, names
+ *                       without the language_model prefix, the injection
+ *                       weights as rows of the mix-down, one engram table
+ *                       per head, gains folded.  The values are those of
+ *                       flashnext-tiny-mlx, so it is held to that fixture's
+ *                       oracle, and its logits to that fixture's logits
+ *                       exactly.
+ *
  * For each, the engine's CPU reference forward is held to the oracle and the
  * Metal forward to the CPU reference.  Every feature of the real model is on
  * in the toy -- four residual streams, MoE with a shared expert, the sigmoid
@@ -53,7 +63,8 @@ static int32_t read_floats(const qj_doc *d, const qj_node *arr, float *out, int3
     return n;
 }
 
-static void check_fixture(const char *dir, bool mlx) {
+/* `oracle_dir` holds the oracle.json; `moe` is the qwen4_moe layout. */
+static void check_fixture(const char *dir, const char *oracle_dir, bool mlx, bool moe) {
     char err[512] = "";
     printf("== %s\n", dir);
 
@@ -63,6 +74,10 @@ static void check_fixture(const char *dir, bool mlx) {
     if (!e) return;
     const qw_config *c = qwasar_engine_config(e);
     CHECK(c->family == QW_FAMILY_QWEN4_EXP, "family");
+    CHECK(c->qwen4_moe == moe, "qwen4_moe = %d", c->qwen4_moe);
+    /* The toy is not at Qwen4 35B-A3B's width, so it gets the family's id. */
+    CHECK(!strcmp(qwasar_model_id(e), moe ? "qwen4-moe" : "qwen3.8-flash-next"),
+          "model id %s", qwasar_model_id(e));
     CHECK(c->ple_layer == 1, "ple_layer = %d, expected 1 (zero-indexed)", c->ple_layer);
     CHECK(qwasar_engine_shape(e)->hc_hidden == 256, "hc_hidden = %d", qwasar_engine_shape(e)->hc_hidden);
     CHECK(!qwasar_engine_layer(e, 3)->is_linear_attn && qwasar_engine_layer(e, 2)->is_linear_attn,
@@ -85,6 +100,13 @@ static void check_fixture(const char *dir, bool mlx) {
         CHECK(P->head_off[15] == 2027, "head 15 offset %lld", (long long)P->head_off[15]);
         CHECK(P->table_rows == 2304, "table rows %lld", (long long)P->table_rows);
         CHECK(P->q_group == (mlx ? 32 : 0), "engram table group %d", P->q_group);
+        /* mlx-lm: one table per head, each starting at its head's offset. */
+        if (moe) {
+            CHECK(P->n_shards == 16, "engram table in %d parts", P->n_shards);
+            for (int i = 0; i < 16; i++)
+                CHECK(P->shard_start[i] == P->head_off[i], "table %d starts at row %lld, head at %lld",
+                      i, (long long)P->shard_start[i], (long long)P->head_off[i]);
+        }
     }
 
     /* The format was read the way it was written. */
@@ -93,6 +115,15 @@ static void check_fixture(const char *dir, bool mlx) {
     CHECK(qwasar_engine_embed(e)->group_size == (mlx ? 32 : 64), "embedding group %d",
           qwasar_engine_embed(e)->group_size);
     CHECK(L0->moe.router && L0->moe.router->dtype == QW_DT_BF16, "router bound as BF16");
+    /* The injection weights are bound as BF16 [hc, hc*hidden] whether they
+     * were a tensor of their own or the last rows of the mix-down. */
+    CHECK(L0->attn_hc.block_inject && L0->attn_hc.block_inject->dtype == QW_DT_BF16
+          && L0->attn_hc.block_inject->shape[0] == c->hc_count
+          && L0->attn_hc.block_inject->shape[1] == qwasar_engine_shape(e)->hc_hidden,
+          "layer 0 injection weights");
+    CHECK(L0->attn_hc.mix_down.out_features == c->hc_lowrank
+          && L0->attn_hc.mix_down.weight->shape[0] == c->hc_lowrank + (moe ? c->hc_count : 0),
+          "layer 0 mix-down stores %lld rows", (long long)L0->attn_hc.mix_down.weight->shape[0]);
     {
         /* Every (1+w) gain carries its +1 once bound, whichever way it was
          * stored: a gain near zero here is a norm that zeroes its input. */
@@ -105,7 +136,7 @@ static void check_fixture(const char *dir, bool mlx) {
 
     /* The oracle. */
     char path[512];
-    snprintf(path, sizeof path, "%s/oracle.json", dir);
+    snprintf(path, sizeof path, "%s/oracle.json", oracle_dir);
     qj_doc d;
     if (!qj_parse_file(&d, path)) { CHECK(false, "cannot parse %s: %s", path, d.err); return; }
     const qj_node *root = qj_root(&d);
@@ -373,10 +404,46 @@ static void check_memory_guard(void) {
     printf("== memory guard: %s\n", e ? "LOADED" : "refused as it should be");
 }
 
+/* Two layouts of the same weights give the same logits, bit for bit: the
+ * loader only renames, re-slices and re-rounds as the other layout's writer
+ * did.  A row range off by one, or a gain folded twice, shows here. */
+static void check_same_logits(const char *dir_a, const char *dir_b) {
+    static const int32_t tokens[24] = { 250, 5, 17, 200, 33, 251, 9, 9, 120, 64, 3, 77,
+                                        18, 241, 6, 90, 151, 2, 44, 251, 13, 99, 180, 7 };
+    const int32_t n = 24;
+    float *logits[2] = { NULL, NULL };
+    int32_t vocab = 0;
+    const char *dirs[2] = { dir_a, dir_b };
+    for (int k = 0; k < 2; k++) {
+        char err[512] = "";
+        qwasar_options o = { .model_path = dirs[k], .context_size = 256 };
+        qwasar_engine *e = qwasar_engine_load(&o, err, sizeof err);
+        CHECK(e != NULL, "load %s: %s", dirs[k], err);
+        if (!e) continue;
+        vocab = qwasar_engine_config(e)->vocab_size;
+        logits[k] = calloc((size_t)n * vocab, sizeof(float));
+        qw_flash_ref *r = qw_flash_ref_new(e, 256);
+        CHECK(r && qw_flash_ref_forward(r, tokens, n, logits[k], NULL, err, sizeof err),
+              "reference forward on %s: %s", dirs[k], err);
+        qw_flash_ref_free(r);
+        qwasar_engine_free(e);
+    }
+    if (logits[0] && logits[1]) {
+        float md = 0.0f;
+        for (int32_t i = 0; i < n * vocab; i++)
+            if (fabsf(logits[0][i] - logits[1][i]) > md) md = fabsf(logits[0][i] - logits[1][i]);
+        printf("== %s vs %s: logits max |diff| %.2e\n", dir_a, dir_b, md);
+        CHECK(md == 0.0f, "the two layouts of the same weights differ by %.3e", md);
+    }
+    free(logits[0]); free(logits[1]);
+}
+
 int main(void) {
     check_memory_guard();
-    check_fixture("tests/fixtures/flashnext-tiny-q4", false);
-    check_fixture("tests/fixtures/flashnext-tiny-mlx", true);
+    check_fixture("tests/fixtures/flashnext-tiny-q4", "tests/fixtures/flashnext-tiny-q4", false, false);
+    check_fixture("tests/fixtures/flashnext-tiny-mlx", "tests/fixtures/flashnext-tiny-mlx", true, false);
+    check_fixture("tests/fixtures/qwen4-tiny-mlx", "tests/fixtures/flashnext-tiny-mlx", true, true);
+    check_same_logits("tests/fixtures/flashnext-tiny-mlx", "tests/fixtures/qwen4-tiny-mlx");
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("flashnext: all checks pass\n");
     return 0;

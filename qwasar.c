@@ -86,6 +86,25 @@ static bool qw_name_is_host(const char *name, size_t len) {
     return false;
 }
 
+/* The name a tensor is bound by.  mlx-lm's builds of the qwen4 family name
+ * the text model `model.*` and `lm_head.*` and the vision tower
+ * `model.vision_tower.*`; mlx-vlm's and our converter's name them
+ * `language_model.model.*`, `language_model.lm_head.*` and `vision_tower.*`,
+ * which are the names the binder uses.  Returns the length written to `out`. */
+static size_t qw_canonical_name(bool flat, const char *name, size_t len, char *out, size_t cap) {
+    static const char vis[] = "model.vision_tower.", mod[] = "model.", head[] = "lm_head.";
+    const char *prefix = "";
+    size_t skip = 0;
+    if (flat && len >= sizeof vis - 1 && !memcmp(name, vis, sizeof vis - 1)) {
+        skip = sizeof mod - 1;                       /* -> vision_tower.* */
+    } else if (flat && ((len >= sizeof mod - 1 && !memcmp(name, mod, sizeof mod - 1))
+                     || (len >= sizeof head - 1 && !memcmp(name, head, sizeof head - 1)))) {
+        prefix = "language_model.";
+    }
+    const int n = snprintf(out, cap, "%s%.*s", prefix, (int)(len - skip), name + skip);
+    return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
 static qw_dtype qw_dtype_parse(const char *s, uint32_t len) {
     struct { const char *n; qw_dtype d; } map[] = {
         { "F32", QW_DT_F32 }, { "F16", QW_DT_F16 }, { "BF16", QW_DT_BF16 },
@@ -483,7 +502,13 @@ static bool qw_load_shard(qwasar_engine *e, const char *path, char *err, size_t 
         if (!t) { if (copy_fd >= 0) close(copy_fd); qj_free(&doc); qw_errf(err, errcap, "out of memory"); return false; }
 
         const bool host = !has_device || qw_name_is_host(doc.text + m->key_off, m->key_len);
-        t->name   = qw_arena_str(&e->names, doc.text + m->key_off, m->key_len);
+        {
+            char canon[512];
+            const size_t cl = qw_canonical_name(e->config.family == QW_FAMILY_QWEN4_EXP,
+                                                doc.text + m->key_off, m->key_len,
+                                                canon, sizeof canon);
+            t->name = qw_arena_str(&e->names, canon, cl);
+        }
         t->nbytes = (size_t)o1->u.num - (size_t)o0->u.num;
         if (host) {
             t->buf    = NULL;
@@ -704,11 +729,16 @@ static bool qw_load_config(qwasar_engine *e, char *err, size_t errcap) {
     char model_type[64] = "";
     qj_str_copy(&d, root, "model_type", model_type, sizeof model_type);
     const qj_node *tc = qj_get(&d, root, "text_config");
-    if (!tc && !strcmp(model_type, "qwen4_exp_text")) {
-        /* A text-only Flash-Next checkpoint keeps the text fields at the root. */
+    /* qwen4_moe is the release name of the qwen4_exp architecture: Qwen4
+     * 35B-A3B has the layers of Flash-Next at other dimensions, and every
+     * dimension is read from the config. */
+    const bool qwen4_moe = !strcmp(model_type, "qwen4_moe") || !strcmp(model_type, "qwen4_moe_text");
+    if (!tc && (!strcmp(model_type, "qwen4_exp_text") || !strcmp(model_type, "qwen4_moe_text"))) {
+        /* A text-only checkpoint of the family keeps the text fields at the root. */
         tc = root;
-        snprintf(model_type, sizeof model_type, "qwen4_exp");
     }
+    if (qwen4_moe || !strcmp(model_type, "qwen4_exp_text"))
+        snprintf(model_type, sizeof model_type, "qwen4_exp");
     if (!tc) {
         qw_errf(err, errcap, "config.json has no text_config -- is this a Qwen3.8 VLM checkpoint?");
         qj_free(&d);
@@ -719,8 +749,8 @@ static bool qw_load_config(qwasar_engine *e, char *err, size_t errcap) {
     else if (!strcmp(model_type, "qwen4_exp")) family = QW_FAMILY_QWEN4_EXP;
     else {
         qw_errf(err, errcap,
-                "unsupported model_type \"%s\" (qwasar implements the Qwen3.8 family: "
-                "qwen3_5 and qwen4_exp)", model_type);
+                "unsupported model_type \"%s\" (qwasar implements qwen3_5, qwen4_exp "
+                "and qwen4_moe)", model_type);
         qj_free(&d);
         return false;
     }
@@ -728,6 +758,7 @@ static bool qw_load_config(qwasar_engine *e, char *err, size_t errcap) {
     qw_config *c = &e->config;
     memset(c, 0, sizeof *c);
     c->family = family;
+    c->qwen4_moe = qwen4_moe;
 
     c->hidden_size             = (int32_t)qj_int_or(&d, tc, "hidden_size", 0);
     c->intermediate_size       = (int32_t)qj_int_or(&d, tc, "intermediate_size", 0);
@@ -903,9 +934,12 @@ static bool qw_qgroup_from_shapes(qw_qlinear *ql, const char *prefix, char *err,
 
 /* Binds one quantised linear and cross-checks the shapes implied by the MLX
  * affine layout, which is where a mis-parsed config shows up first. */
-static bool qw_bind_qlinear(qwasar_engine *e, qw_qlinear *ql, const char *prefix,
-                            int32_t in_features, int32_t out_features,
-                            char *err, size_t errcap) {
+/* `stored_rows` is the row count of the tensors; the linear reads the first
+ * `out_features` of them.  The two differ only where a build appends other
+ * rows to a matrix (qw_bind_hc). */
+static bool qw_bind_qlinear_rows(qwasar_engine *e, qw_qlinear *ql, const char *prefix,
+                                 int32_t in_features, int32_t out_features, int32_t stored_rows,
+                                 char *err, size_t errcap) {
     ql->weight = qw_table_findf(&e->tensors, "%s.weight", prefix);
     ql->scales = qw_table_findf(&e->tensors, "%s.scales", prefix);
     ql->biases = qw_table_findf(&e->tensors, "%s.biases", prefix);
@@ -919,22 +953,28 @@ static bool qw_bind_qlinear(qwasar_engine *e, qw_qlinear *ql, const char *prefix
     const int32_t words   = in_features / 8;                    /* 8 nibbles per u32 */
     if (!qw_qgroup_from_shapes(ql, prefix, err, errcap)) return false;
     const int32_t groups  = in_features / ql->group_size;
-    if (ql->weight->ndim != 2 || ql->weight->shape[0] != out_features
+    if (ql->weight->ndim != 2 || ql->weight->shape[0] != stored_rows
         || ql->weight->shape[1] != words) {
         qw_errf(err, errcap, "%s.weight is [%lld,%lld], expected [%d,%d]", prefix,
                 (long long)ql->weight->shape[0], (long long)ql->weight->shape[1],
-                out_features, words);
+                stored_rows, words);
         return false;
     }
-    if (ql->scales->ndim != 2 || ql->scales->shape[0] != out_features
-        || ql->scales->shape[1] != groups) {
+    if (ql->scales->ndim != 2 || ql->scales->shape[0] != stored_rows
+        || ql->scales->shape[1] != groups || ql->biases->nbytes != ql->scales->nbytes) {
         qw_errf(err, errcap, "%s.scales is [%lld,%lld], expected [%d,%d]", prefix,
                 (long long)ql->scales->shape[0], (long long)ql->scales->shape[1],
-                out_features, groups);
+                stored_rows, groups);
         return false;
     }
     e->weight_bytes_text += ql->weight->nbytes + ql->scales->nbytes + ql->biases->nbytes;
     return true;
+}
+
+static bool qw_bind_qlinear(qwasar_engine *e, qw_qlinear *ql, const char *prefix,
+                            int32_t in_features, int32_t out_features,
+                            char *err, size_t errcap) {
+    return qw_bind_qlinear_rows(e, ql, prefix, in_features, out_features, out_features, err, errcap);
 }
 
 static const qw_tensor *qw_bind_norm(qwasar_engine *e, const char *fmt, int layer,
@@ -1423,6 +1463,10 @@ static const qw_tensor *qw_bind_gdn_scalar(qwasar_engine *e, const char *fmt, in
  * it -- MLX stores the router 8-bit and the injection weights 4-bit.  Both
  * are a few MB in all, and the router decides top-k, so it is not worth a
  * kernel of its own. */
+static const qw_tensor *qw_dequant_rows(qwasar_engine *e, const char *name, const qw_tensor *w,
+                                        const qw_tensor *sc, const qw_tensor *bi, int64_t row0,
+                                        int64_t rows, int64_t cols, char *err, size_t errcap);
+
 static const qw_tensor *qw_bind_small(qwasar_engine *e, const char *prefix, int64_t rows,
                                       int64_t cols, char *err, size_t errcap) {
     char p[320];
@@ -1437,19 +1481,30 @@ static const qw_tensor *qw_bind_small(qwasar_engine *e, const char *prefix, int6
                 prefix, (long long)rows, (long long)cols);
         return NULL;
     }
+    const qw_tensor *d = qw_dequant_rows(e, p, w, sc, bi, 0, rows, cols, err, errcap);
+    if (d) e->weight_bytes_text += w->nbytes + sc->nbytes + bi->nbytes;
+    return d;
+}
+
+/* Rows [row0, row0 + rows) of a 4- or 8-bit MLX affine matrix, as a BF16
+ * [rows, cols] tensor the engine owns, named `name`. */
+static const qw_tensor *qw_dequant_rows(qwasar_engine *e, const char *name, const qw_tensor *w,
+                                        const qw_tensor *sc, const qw_tensor *bi, int64_t row0,
+                                        int64_t rows, int64_t cols, char *err, size_t errcap) {
     const int64_t bits = w->shape[1] * 32 / cols, groups = sc->shape[1];
     const int64_t group = groups ? cols / groups : 0;
     if ((bits != 4 && bits != 8) || w->shape[1] * 32 != bits * cols || group * groups != cols
-        || group % (32 / bits) != 0) {
+        || group % (32 / bits) != 0 || row0 + rows > w->shape[0] || row0 + rows > sc->shape[0]) {
         qw_errf(err, errcap, "%s: %lld words and %lld groups per row do not describe %lld inputs",
-                prefix, (long long)w->shape[1], (long long)groups, (long long)cols);
+                name, (long long)w->shape[1], (long long)groups, (long long)cols);
         return NULL;
     }
     uint16_t *out;
-    qw_tensor *d = qw_derived_bf16(e, p, 2, rows, cols, &out);
-    if (!d) { qw_errf(err, errcap, "out of memory for %s", p); return NULL; }
-    const uint32_t *wd = qw_tensor_data(w);
-    const uint16_t *sd = qw_tensor_data(sc), *bd = qw_tensor_data(bi);
+    qw_tensor *d = qw_derived_bf16(e, name, 2, rows, cols, &out);
+    if (!d) { qw_errf(err, errcap, "out of memory for %s", name); return NULL; }
+    const uint32_t *wd = (const uint32_t *)qw_tensor_data(w) + row0 * w->shape[1];
+    const uint16_t *sd = (const uint16_t *)qw_tensor_data(sc) + row0 * groups;
+    const uint16_t *bd = (const uint16_t *)qw_tensor_data(bi) + row0 * groups;
     const int64_t per_word = 32 / bits;
     const uint32_t mask = (1u << bits) - 1;
     for (int64_t r = 0; r < rows; r++)
@@ -1460,7 +1515,6 @@ static const qw_tensor *qw_bind_small(qwasar_engine *e, const char *prefix, int6
                           + qw_bf16_to_f32_c(bd[r * groups + j / group]);
             out[r * cols + j] = qw_f32_to_bf16_c(v);
         }
-    e->weight_bytes_text += w->nbytes + sc->nbytes + bi->nbytes;
     return d;
 }
 
@@ -1517,15 +1571,29 @@ static bool qw_bind_hc(qwasar_engine *e, qw_hc *hc, const char *prefix, bool inj
     char p[300];
     snprintf(p, sizeof p, "%s.hc_norm.weight", prefix);
     if (!(hc->hc_norm = qw_bind_gain(e, p, HH, err, errcap))) return false;
+    /* mlx-lm stores the injection weights as `hc_count` more rows of the
+     * mix-down, after its `hc_lowrank` own: one matrix, and no
+     * block_inject_weight tensor.  The mix-down then reads the first
+     * hc_lowrank rows where they lie, and the injection rows -- 4 of them --
+     * are dequantised into the BF16 matrix the injection kernel reads. */
+    char q[320];
+    snprintf(q, sizeof q, "%s.block_inject_weight.weight", prefix);
+    const bool merged = inject && !qw_table_find(&e->tensors, q);
     snprintf(p, sizeof p, "%s.input_mix_weight_down", prefix);
-    if (!qw_bind_qlinear(e, &hc->mix_down, p, HH, c->hc_lowrank, err, errcap)) return false;
-    snprintf(p, sizeof p, "%s.input_mix_weight_up", prefix);
-    if (!qw_bind_qlinear(e, &hc->mix_up, p, c->hc_lowrank, HH, err, errcap)) return false;
+    if (!qw_bind_qlinear_rows(e, &hc->mix_down, p, HH, c->hc_lowrank,
+                              c->hc_lowrank + (merged ? c->hc_count : 0), err, errcap)) return false;
     hc->block_inject = NULL;
-    if (inject) {
+    if (merged) {
+        hc->block_inject = qw_dequant_rows(e, q, hc->mix_down.weight, hc->mix_down.scales,
+                                           hc->mix_down.biases, c->hc_lowrank, c->hc_count, HH,
+                                           err, errcap);
+        if (!hc->block_inject) return false;
+    } else if (inject) {
         snprintf(p, sizeof p, "%s.block_inject_weight", prefix);
         if (!(hc->block_inject = qw_bind_small(e, p, c->hc_count, HH, err, errcap))) return false;
     }
+    snprintf(p, sizeof p, "%s.input_mix_weight_up", prefix);
+    if (!qw_bind_qlinear(e, &hc->mix_up, p, c->hc_lowrank, HH, err, errcap)) return false;
     return true;
 }
 
@@ -1625,19 +1693,29 @@ static bool qw_bind_ple(qwasar_engine *e, qw_ple *P, const char *prefix, char *e
 
     /* The table's shards, in order, until the names run out; together they
      * must be exactly the padded row count the hash was sized for. */
-    /* Our converter keeps the table BF16 as `shard_N`; MLX quantises it
-     * 4-bit as `shards.N.{weight,scales,biases}`. */
+    /* Our converter keeps the table BF16 as `shard_N`; mlx-vlm quantises it
+     * 4-bit as `shards.N.{weight,scales,biases}`, equal row shards of the
+     * padded table.  mlx-lm stores one 4-bit table per head, `N.{weight,
+     * scales,biases}`, head N's rows only and no padding: a shard then
+     * starts at its head's offset, so the lookup is the same. */
+    static const char *const qnames[2] = { "shards.%d", "%d" };
+    bool per_head = false;
     P->n_shards = 0;
     P->q_group = 0;
     P->shard_start[0] = 0;
     for (;;) {
         snprintf(p, sizeof p, "%s.ple_embedding.ngram_embedding.shard_%d.weight", prefix, P->n_shards);
         const qw_tensor *t = qw_table_find(&e->tensors, p), *ts = NULL, *tb = NULL;
-        if (!t) {
-            snprintf(p, sizeof p, "%s.ple_embedding.ngram_embedding.shards.%d.weight", prefix, P->n_shards);
+        for (int k = 0; !t && k < 2; k++) {
+            if (P->n_shards > 0 && per_head != (k == 1)) continue;   /* one naming per table */
+            char part[32];
+            snprintf(part, sizeof part, qnames[k], P->n_shards);
+            snprintf(p, sizeof p, "%s.ple_embedding.ngram_embedding.%s.weight", prefix, part);
             t = qw_table_find(&e->tensors, p);
-            ts = qw_table_findf(&e->tensors, "%s.ple_embedding.ngram_embedding.shards.%d.scales", prefix, P->n_shards);
-            tb = qw_table_findf(&e->tensors, "%s.ple_embedding.ngram_embedding.shards.%d.biases", prefix, P->n_shards);
+            if (!t) continue;
+            ts = qw_table_findf(&e->tensors, "%s.ple_embedding.ngram_embedding.%s.scales", prefix, part);
+            tb = qw_table_findf(&e->tensors, "%s.ple_embedding.ngram_embedding.%s.biases", prefix, part);
+            per_head = k == 1;
         }
         if (!t) break;
         if (P->n_shards >= QW_MAX_ENGRAM_SHARDS) {
@@ -1673,7 +1751,21 @@ static bool qw_bind_ple(qwasar_engine *e, qw_ple *P, const char *prefix, char *e
         qw_errf(err, errcap, "missing engram table %s.ple_embedding.ngram_embedding.shard_0.weight", prefix);
         return false;
     }
-    if (P->shard_start[P->n_shards] != P->table_rows) {
+    if (per_head) {
+        /* Each table is one head's vocabulary, a prime derived from the
+         * config: a table of another size is a different hash. */
+        if (P->n_shards != P->n_heads) {
+            qw_errf(err, errcap, "engram table has %d per-head tables, expected %d",
+                    P->n_shards, P->n_heads);
+            return false;
+        }
+        for (int32_t h = 0; h < P->n_heads; h++)
+            if (P->shard[h]->shape[0] != P->head_size[h]) {
+                qw_errf(err, errcap, "engram head %d has %lld rows, %lld as derived from config",
+                        h, (long long)P->shard[h]->shape[0], (long long)P->head_size[h]);
+                return false;
+            }
+    } else if (P->shard_start[P->n_shards] != P->table_rows) {
         qw_errf(err, errcap, "engram table has %lld rows across %d shards, expected %lld",
                 (long long)P->shard_start[P->n_shards], P->n_shards, (long long)P->table_rows);
         return false;
@@ -2087,12 +2179,20 @@ static int qw_small_model(const qwasar_engine *e) {
     return -1;
 }
 
+/* qwen4_moe at Qwen4 35B-A3B's width is that model; any other width is a
+ * Qwen4 model the engine has no name for. */
+static bool qw_is_35b_a3b(const qwasar_engine *e) {
+    return e->config.qwen4_moe && e->config.hidden_size == 2048 && e->config.num_hidden_layers == 40;
+}
+
 const char *qwasar_model_id(const qwasar_engine *e) {
+    if (e->config.qwen4_moe) return qw_is_35b_a3b(e) ? "qwen4-35b-a3b" : "qwen4-moe";
     if (e->config.family == QW_FAMILY_QWEN4_EXP) return "qwen3.8-flash-next";
     const int s = qw_small_model(e);
     return s >= 0 ? qw_small_models[s].id : "qwen3.8-27b";
 }
 const char *qwasar_model_name(const qwasar_engine *e) {
+    if (e->config.qwen4_moe) return qw_is_35b_a3b(e) ? "Qwen4 35B-A3B" : "Qwen4 MoE";
     if (e->config.family == QW_FAMILY_QWEN4_EXP) return "Qwen3.8 Flash-Next";
     const int s = qw_small_model(e);
     return s >= 0 ? qw_small_models[s].name : "Qwen3.8 27B";

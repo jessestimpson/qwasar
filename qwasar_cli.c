@@ -26,7 +26,7 @@ static void emit_token(const qwasar_tokenizer *tok, int32_t id, bool *in_reasoni
 
 static void usage(FILE *out) {
     fprintf(out,
-        "qwasar -- Qwen3.8 inference on macOS Metal\n"
+        "qwasar -- Qwen3.8 and Qwen4 inference on macOS Metal\n"
         "\n"
         "usage: qwasar [-m <model-dir>] [options]\n"
         "\n"
@@ -44,6 +44,7 @@ static void usage(FILE *out) {
         "  -p, --prompt <text>   user message\n"
         "  -s, --system <text>   system message\n"
         "      --effort <level>  reasoning effort: xhigh (default), medium, low\n"
+        "                        (Qwen4 35B-A3B: medium renders as \"high\")\n"
         "      --no-think        skip the reasoning block\n"
         "      --show-think      print the reasoning block (hidden by default)\n"
         "      --presence-penalty <x>\n"

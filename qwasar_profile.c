@@ -109,7 +109,11 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile 
     if (!text) text = root;
     char type[32] = "";
     qj_str_copy(&d, root, "model_type", type, sizeof type);
-    const bool flash = !strncmp(type, "qwen4_exp", 9);
+    /* Qwen4 35B-A3B (qwen4_moe) has the Flash-Next architecture.  Its
+     * per-token cost is 28.3 KB and its fixed cost is below Flash-Next's, so
+     * the Flash-Next figures below are upper bounds for it. */
+    const bool moe = !strncmp(type, "qwen4_moe", 9);
+    const bool flash = moe || !strncmp(type, "qwen4_exp", 9);
     snprintf(p->family, sizeof p->family, "%s", flash ? "qwen4_exp" : "qwen3_5");
     p->max_ctx = (int32_t)qj_int_or(&d, text, "max_position_embeddings", 262144);
     if (p->max_ctx <= 0) p->max_ctx = 262144;
@@ -129,7 +133,7 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile 
      * header may be unreadable in ways open() does not report.  The known
      * figures stand in, and the log says so. */
     if (!resident_bytes(model_path, &p->weights) || p->weights == 0) {
-        p->weights = flash ? 79520000000ull : 16020000000ull;
+        p->weights = moe ? 19750000000ull : flash ? 79520000000ull : 16020000000ull;
         fprintf(stderr, "qwasar: could not read the shard headers under %s; assuming %.1f GB resident\n",
                 model_path, p->weights / 1e9);
     }

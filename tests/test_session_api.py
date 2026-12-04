@@ -48,7 +48,10 @@ TIMEOUT = 900
 # Long enough that the prefix passes the checkpoint store's 256-token floor
 # on the toy tokenizer (one token a character), which is what makes the
 # shared-prefix and park tests meaningful.
-SYSTEM = "You are a careful assistant who reads before answering. " * 6
+# The rendered prefix (system turn plus tools block) must hold at least 256
+# tokens on every model: the server does not checkpoint a shorter prefix.
+# Qwen4 35B-A3B renders 6 repetitions and one tool as 233 tokens.
+SYSTEM = "You are a careful assistant who reads before answering. " * 10
 READ_TOOL = {"type": "function", "function": {
     "name": "read", "description": "Read a file and return its contents.",
     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}

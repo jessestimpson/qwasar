@@ -11,15 +11,17 @@
 #     ./qwasar -p "Hello"
 #
 # A target is the part of the model's name that tells it apart -- 9b, 27b,
-# flash-next, and 27b-mtp for the 27B's draft head -- and each links
+# 35b-a3b, flash-next, and 27b-mtp for the 27B's draft head -- and each links
 # ./qwasar-<target>.  ./qwasar-model, which the binaries use when -m is
 # absent, points at the first model downloaded, or at any with --default.
 #
-# Three models, one engine: Qwen3.8 27B (dense, ~16 GB, runs on a 32 GB Mac),
+# Four models, one engine: Qwen3.8 27B (dense, ~16 GB, runs on a 32 GB Mac),
 # Qwen3.8 Flash-Next (a 125B mixture of experts with 6B active, ~111 GB,
-# which needs a 128 GB Mac), and Qwen3.5 9B (dense, ~6 GB, for 16 GB Macs --
-# the previous generation, but the same architecture, tokenizer and chat
-# format).  The engine tells them apart by config.json.
+# which needs a 128 GB Mac), Qwen4 35B-A3B (a mixture of experts with 3B
+# active, ~31 GB, the release of Flash-Next's architecture at a size a 32 GB
+# Mac holds), and Qwen3.5 9B (dense, ~6 GB, for 16 GB Macs -- the previous
+# generation, but the same architecture, tokenizer and chat format).  The
+# engine tells them apart by config.json.
 #
 # Run with no arguments to have it suggest one for this Mac's memory.
 #
@@ -79,6 +81,31 @@ FLASH_GB=112
 # ~80 GB of weights wired), so the download is refused too unless --force.
 FLASH_MIN_MEM_GB=96
 
+# Qwen4 35B-A3B, mlx-community's 4-bit text build, made with mlx-lm: group 64,
+# the router in BF16, the injection weights stored as rows of the mix-down,
+# one 4-bit engram table per head.  The engine reads that format as it is.
+# The build has no vision tower, and the engine does not run this family's
+# tower, so the build with one (mlx-community/Qwen4-35B-A3B-4bit) adds
+# nothing here.
+Q4_REPO="mlx-community/Qwen4-35B-A3B-4bit-text"
+Q4_REV="a273992c21ffb7ce7fdfd67c360a6497d5bb364f"
+Q4_NAME="Qwen4-35B-A3B-MLX-4bit-text"
+Q4_FILES="config.json
+model.safetensors.index.json
+tokenizer.json
+model-00001-of-00007.safetensors
+model-00002-of-00007.safetensors
+model-00003-of-00007.safetensors
+model-00004-of-00007.safetensors
+model-00005-of-00007.safetensors
+model-00006-of-00007.safetensors
+model-00007-of-00007.safetensors"
+Q4_GB=32
+# The engine holds 18.4 GB of its weights in memory and asks for 22.2 GB free
+# to load it; the 10.7 GB engram table stays on disk.  A 24 GB Mac's GPU
+# memory limit is below that.
+Q4_MIN_MEM_GB=32
+
 MTP_REPO="EigenLabs/Qwen3.8-27B-MTP-bf16"
 MTP_REV="26a328e070875b0314d652a039b6b59902690f03"
 MTP_NAME="Qwen3.8-27B-MTP-bf16"
@@ -121,6 +148,13 @@ Targets -- each links ./qwasar-TARGET:
        model (8-bit, 6-bit, FP8, GGUF) will not load: the kernels are built
        around the MLX affine 4-bit format on purpose (PLAN.md section 1.2).
        Repository: $MODEL_REPO
+
+  35b-a3b
+       Qwen4 35B-A3B: a mixture of experts with 3B active per token, MLX
+       affine 4-bit (group 64), text only.  About 31 GB on disk; ~18 GB of it
+       is held in memory and the engram table stays on disk, so it runs on a
+       32 GB Mac.
+       Repository: $Q4_REPO
 
   flash-next
        Qwen3.8 Flash-Next: a 125B mixture of experts with 6B active per
@@ -189,7 +223,8 @@ fastest model and the one the agent is best on.
 
     ./download_model.sh flash-next --default
 
-The 27B also runs here (./download_model.sh 27b), at ~16 GB.
+The 27B (./download_model.sh 27b, ~16 GB) and Qwen4 35B-A3B
+(./download_model.sh 35b-a3b, ~31 GB) also run here.
 EOF
     elif [ "$mem" -ge "$MODEL_MIN_MEM_GB" ]; then
         cat <<EOF
@@ -197,8 +232,9 @@ Suggested: Qwen3.8 27B -- ~16 GB download and in memory.
 
     ./download_model.sh 27b
 
-For speed over quality, Qwen3.5 9B runs here too (./download_model.sh 9b).
-Flash-Next needs a 128 GB Mac.
+Qwen4 35B-A3B also runs here (./download_model.sh 35b-a3b), at ~31 GB on
+disk and ~18 GB in memory.  For speed over quality, Qwen3.5 9B runs here too
+(./download_model.sh 9b).  Flash-Next needs a 128 GB Mac.
 EOF
     elif [ "$mem" -ge "$NINEB_MIN_MEM_GB" ]; then
         cat <<EOF
@@ -206,7 +242,7 @@ Suggested: Qwen3.5 9B -- ~6 GB download, ~8 GB in memory.
 
     ./download_model.sh 9b --default
 
-The 27B needs a 32 GB Mac and Flash-Next a 128 GB one.
+The 27B and Qwen4 35B-A3B need a 32 GB Mac and Flash-Next a 128 GB one.
 EOF
     else
         cat <<EOF
@@ -236,7 +272,7 @@ while [ $# -gt 0 ]; do
         --verify) VERIFY=1 ;;
         --force) FORCE=1 ;;
         --default) AS_DEFAULT=1 ;;
-        9b|27b|flash-next|27b-mtp) TARGETS="$TARGETS $1" ;;
+        9b|27b|35b-a3b|flash-next|27b-mtp) TARGETS="$TARGETS $1" ;;
         # The names before 27b and 27b-mtp, kept so scripts and habits work.
         model)    echo "(model is now called 27b)" >&2; TARGETS="$TARGETS 27b" ;;
         mtp-head) echo "(mtp-head is now called 27b-mtp)" >&2; TARGETS="$TARGETS 27b-mtp" ;;
@@ -315,6 +351,9 @@ if [ "$FORCE" -eq 0 ] && [ "$(mem_gb)" -gt 0 ]; then
             flash-next)
                 [ "$(mem_gb)" -ge "$FLASH_MIN_MEM_GB" ] || too_small Flash-Next \
                     "Flash-Next holds ~80 GB of weights in memory, so it needs a 128 GB Mac." ;;
+            35b-a3b)
+                [ "$(mem_gb)" -ge "$Q4_MIN_MEM_GB" ] || too_small "Qwen4 35B-A3B" \
+                    "Qwen4 35B-A3B holds ~18 GB of weights in memory, so it needs a 32 GB Mac." ;;
             27b)
                 [ "$(mem_gb)" -ge "$MODEL_MIN_MEM_GB" ] || too_small "the 27B" \
                     "The 27B holds ~16 GB of weights plus its context, so it needs a 32 GB Mac." ;;
@@ -434,6 +473,9 @@ for t in $TARGETS; do
         27b)
             fetch "$MODEL_REPO" "$MODEL_REV" "$MODEL_NAME" "$MODEL_FILES" qwasar-27b "$MODEL_GB"
             link_default "$MODEL_NAME" 27b ;;
+        35b-a3b)
+            fetch "$Q4_REPO" "$Q4_REV" "$Q4_NAME" "$Q4_FILES" qwasar-35b-a3b "$Q4_GB"
+            link_default "$Q4_NAME" 35b-a3b ;;
         flash-next)
             fetch "$FLASH_REPO" "$FLASH_REV" "$FLASH_NAME" "$FLASH_FILES" qwasar-flash-next "$FLASH_GB"
             link_default "$FLASH_NAME" flash-next ;;
@@ -450,6 +492,7 @@ for t in $TARGETS; do
     case "$t" in
         9b) name=$NINEB_NAME ;;
         27b) name=$MODEL_NAME ;;
+        35b-a3b) name=$Q4_NAME ;;
         flash-next) name=$FLASH_NAME ;;
         *) continue ;;
     esac

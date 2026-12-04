@@ -12,6 +12,7 @@ import Foundation
 public enum ModelFamily: String, CaseIterable, Sendable, Codable {
     case nineB        // Qwen3.5 9B: model_type qwen3_5, hidden_size 4096
     case dense        // Qwen3.8 27B: model_type qwen3_5, hidden_size 5120
+    case qwen4A3B     // Qwen4 35B-A3B: model_type qwen4_moe, hidden_size 2048
     case flashNext    // Qwen3.8 Flash-Next: model_type qwen4_exp
 
     /// The engine's id for it (`qwasar_model_id`, /v1/server's model.id).
@@ -19,6 +20,7 @@ public enum ModelFamily: String, CaseIterable, Sendable, Codable {
         switch self {
         case .nineB: "qwen3.5-9b"
         case .dense: "qwen3.8-27b"
+        case .qwen4A3B: "qwen4-35b-a3b"
         case .flashNext: "qwen3.8-flash-next"
         }
     }
@@ -37,6 +39,9 @@ public enum ModelFamily: String, CaseIterable, Sendable, Codable {
         case .dense:
             "This is a dense 27B model; about 6 tok/s is the serial bandwidth "
             + "ceiling on a 32 GB M4 — higher means speculation is paying."
+        case .qwen4A3B:
+            "This is Qwen4 35B-A3B, a mixture of experts with 3B active. "
+            + "About 35 tok/s on a 32 GB M4."
         case .flashNext:
             "This is Flash-Next, a mixture of experts with 6B active; about "
             + "68 tok/s on an M5 Max, a little less past 2K tokens of context."
@@ -47,6 +52,7 @@ public enum ModelFamily: String, CaseIterable, Sendable, Codable {
         switch self {
         case .nineB: "Qwen3.5 9B"
         case .dense: "Qwen3.8 27B"
+        case .qwen4A3B: "Qwen4 35B-A3B"
         case .flashNext: "Qwen3.8 Flash-Next"
         }
     }
@@ -57,6 +63,9 @@ public enum ModelFamily: String, CaseIterable, Sendable, Codable {
         case .nineB: "Dense, for 16 GB Macs; ~6 GB on disk, ~8 GB in memory with a 32K "
                    + "context.  The previous Qwen generation: quick, weaker on long tasks."
         case .dense: "Dense; ~18 GB on disk, nearly all of it held in memory."
+        case .qwen4A3B: "Mixture of experts; ~31 GB on disk, ~18 GB held in memory "
+                      + "(its engram table, ~11 GB, stays on disk).  Text only: "
+                      + "the engine does not run this family's vision tower."
         case .flashNext: "Mixture of experts; ~104 GB on disk, ~75 GB held in memory "
                        + "(its engram table stays on disk).  The server will not load it "
                        + "without that much memory free."
@@ -95,6 +104,14 @@ public enum ModelCatalog {
             }
         case "qwen4_exp": family = .flashNext
         case "qwen4_exp_text" where json["text_config"] == nil: family = .flashNext
+        case "qwen4_moe", "qwen4_moe_text":
+            // qwen4_moe is the release name of Flash-Next's architecture.
+            // Qwen4 35B-A3B is the one release, told by its width as the
+            // engine tells it; a text-only config keeps the width at the root.
+            let text = json["text_config"] as? [String: Any]
+            guard type == "qwen4_moe" ? text != nil : text == nil,
+                  ((text ?? json)["hidden_size"] as? Int) == 2048 else { return nil }
+            family = .qwen4A3B
         default: return nil
         }
 

@@ -788,7 +788,9 @@ final class AppState {
     /// failures, and repeated retries" -- so it gets its template's default,
     /// xhigh.  The 27B, at ~6 tokens a second, stays at medium, and so does
     /// the 9B: medium is the effort with no instruction, which is Qwen3.5's
-    /// own template, and its reasoning runs long enough unprompted.
+    /// own template, and its reasoning runs long enough unprompted.  For
+    /// Qwen4 35B-A3B the engine renders medium as "high", which is the
+    /// default of that model's template.
     func defaultEffort(for p: Project) -> ReasoningEffort {
         p.defaultEffort ?? (activeFamily == .flashNext ? .xhigh : .medium)
     }
@@ -1087,11 +1089,13 @@ final class AppState {
             // Flash-Next at xhigh reasons at length before it acts; its card
             // asks for generous output room, so a step gets 64K there.  The
             // 9B's reasoning alone often passes 4K, and at ~15x the 27B's rate
-            // 16K costs it what 4K costs the 27B.
+            // 16K costs it what 4K costs the 27B.  Qwen4 35B-A3B gets the 9B's
+            // budget: it also reasons before it answers and decodes several
+            // times faster than the 27B.
             let budget: Int
             switch activeFamily {
             case .flashNext: budget = rec.effort == .xhigh ? 65_536 : 32_768
-            case .nineB: budget = 16_384
+            case .nineB, .qwen4A3B: budget = 16_384
             default: budget = 4096
             }
             var stats = TurnStats()

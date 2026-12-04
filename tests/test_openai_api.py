@@ -666,7 +666,7 @@ class Streaming(Case):
         # must still be valid UTF-8 (chat_stream decodes strictly), and the
         # pieces must add up to the non-streamed text.
         prompt = [{"role": "user", "content":
-                   "Repeat exactly, nothing else: 你好世界 🌧️🐙🎉 naïve café"}]
+                   "Echo the following text back to me verbatim.\n\n你好世界 🌧️🐙🎉 naïve café"}]
         status, _, events = chat_stream(messages=prompt, **FAST)
         self.assertOk(status, events)
         text = "".join(c["choices"][0]["delta"].get("content") or ""

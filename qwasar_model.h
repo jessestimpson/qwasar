@@ -324,6 +324,7 @@ typedef struct {
     uint8_t layer_linear[QW_MAX_LAYERS];
 
     /* ---- qwen4_exp (Flash-Next) ---- */
+    bool    qwen4_moe;      /* model_type qwen4_moe: the family's release name (Qwen4 35B-A3B) */
     int32_t num_experts, num_experts_per_tok;
     int32_t moe_intermediate_size, shared_expert_intermediate_size;
     bool    norm_topk_prob;

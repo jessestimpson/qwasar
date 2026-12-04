@@ -137,6 +137,10 @@ paraphrasing them would hand it a prompt it has never seen, and would measurably
 change its behaviour.  The text is reproduced as data the model requires, from
 the weights distribution it ships with.
 
+The same holds for Qwen4 35B-A3B: `qwasar_tokenizer.c` embeds the tool-calling
+format description from that model's `chat_template.jinja` verbatim
+(`QW4_TOOLS_HEAD`, `QW4_TOOLS_TAIL`).
+
 Model weights are not included in this repository and are governed by their own
 licence from the Qwen team.
 

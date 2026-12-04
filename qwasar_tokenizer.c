@@ -115,6 +115,11 @@ struct qwasar_tokenizer {
     /* tokenizer.json declares an NFC normalizer (both families do); decomposed
      * input composes before it is split, or the ids differ. */
     bool nfc;
+    /* The chat template to render: Qwen4's where config.json beside the
+     * tokenizer declares model_type qwen4_moe, else Qwen3.8's.  The template
+     * is the model's fact, and the tokenizer is loaded from the model's
+     * directory, so it is read here. */
+    bool qwen4_chat;
 };
 
 static uint64_t qw_fnv(const char *s, size_t n) {
@@ -264,6 +269,14 @@ qwasar_tokenizer *qwasar_tokenizer_load(const char *model_path, char *err, size_
         if (norm) qj_str_copy(&d, norm, "type", ntype, sizeof ntype);
         t->nfc = !strcmp(ntype, "NFC");
     }
+    {
+        qj_doc cfg;
+        char mtype[32] = "";
+        snprintf(path, sizeof path, "%s/config.json", model_path);
+        if (qj_parse_file(&cfg, path)) qj_str_copy(&cfg, qj_root(&cfg), "model_type", mtype, sizeof mtype);
+        qj_free(&cfg);
+        t->qwen4_chat = !strncmp(mtype, "qwen4_moe", 9);
+    }
     t->off     = calloc((size_t)t->n, sizeof *t->off);
     t->len     = calloc((size_t)t->n, sizeof *t->len);
     t->special = calloc((size_t)t->n, sizeof *t->special);
@@ -319,18 +332,29 @@ qwasar_tokenizer *qwasar_tokenizer_load(const char *model_path, char *err, size_
         char lbuf[512], rbuf[512], both[1024];
         uint32_t rank = 0;
         for (const qj_node *m = qj_first(&d, merges); m; m = qj_next(&d, m), rank++) {
-            const qj_node *l, *r;
+            /* A merge is a pair ["left", "right"], or in the older format
+             * mlx-lm's Qwen4 builds carry, one string "left right".  A
+             * byte-level token never holds a space, so the first space is
+             * the separator. */
+            const char *lp, *rp;
+            size_t ll, rl;
             if (m->type == QJ_ARRAY) {
-                l = qj_idx(&d, m, 0);
-                r = qj_idx(&d, m, 1);
+                const qj_node *l = qj_idx(&d, m, 0), *r = qj_idx(&d, m, 1);
+                if (!l || !r || l->type != QJ_STRING || r->type != QJ_STRING) continue;
+                lp = d.text + l->u.str.off; ll = l->u.str.len;
+                rp = d.text + r->u.str.off; rl = r->u.str.len;
+            } else if (m->type == QJ_STRING) {
+                lp = d.text + m->u.str.off;
+                const char *sp = memchr(lp, ' ', m->u.str.len);
+                if (!sp) continue;
+                ll = (size_t)(sp - lp);
+                rp = sp + 1;
+                rl = m->u.str.len - ll - 1;
             } else continue;
-            if (!l || !r || l->type != QJ_STRING || r->type != QJ_STRING) continue;
-            if (l->u.str.len >= sizeof lbuf || r->u.str.len >= sizeof rbuf) continue;
+            if (ll >= sizeof lbuf || rl >= sizeof rbuf) continue;
 
-            size_t ln = qw_bytelevel_decode(d.text + l->u.str.off, l->u.str.len,
-                                            cp_to_byte, lbuf);
-            size_t rn = qw_bytelevel_decode(d.text + r->u.str.off, r->u.str.len,
-                                            cp_to_byte, rbuf);
+            size_t ln = qw_bytelevel_decode(lp, ll, cp_to_byte, lbuf);
+            size_t rn = qw_bytelevel_decode(rp, rl, cp_to_byte, rbuf);
             if (ln + rn >= sizeof both) continue;
             memcpy(both, lbuf, ln);
             memcpy(both + ln, rbuf, rn);
@@ -963,12 +987,56 @@ static const char *QW_TOOLS_TAIL =
     "with your current knowledge and do not tell the user about function calls\n"
     "</IMPORTANT>";
 
+/* ---- Qwen4's template -----------------------------------------------------
+ *
+ * Qwen4 35B-A3B's chat_template.jinja differs from Qwen3.8's in these ways:
+ *
+ *   - The first turn is always a system turn that states the reasoning
+ *     effort, "Reasoning effort is set to <effort>.", followed by the tool
+ *     definitions when there are any.  The efforts are xhigh, high, low and
+ *     off.
+ *   - A system message of the caller's is a system turn of its own, where it
+ *     stands in the conversation.  System and user content is not trimmed.
+ *   - The reasoning block has no newlines: <think>reasoning</think>answer.
+ *     With effort off the generation prompt is <think></think>.
+ *   - Tool calls follow the answer with no separator.
+ *   - A tool result is a turn of its own with the role "tool":
+ *     <|im_start|>tool\n result \n<|im_end|>.
+ *
+ * Verbatim from the model's chat template, as QW_TOOLS_HEAD is. */
+static const char *QW4_TOOLS_HEAD =
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+static const char *QW4_TOOLS_TAIL =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+    "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+    "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+/* Qwen4's name for the caller's effort.  The engine's levels are those of
+ * Qwen3.8 -- xhigh (its default), medium, low -- and Qwen4 has no medium:
+ * "high", Qwen4's own default and the level between low and xhigh, takes its
+ * place. */
+static const char *qw4_effort(const qwasar_chat_options *o) {
+    if (!o->enable_thinking) return "off";
+    if (!o->reasoning_effort || !strcmp(o->reasoning_effort, "xhigh")) return "xhigh";
+    if (!strcmp(o->reasoning_effort, "low")) return "low";
+    return "high";
+}
+
+bool qwasar_chat_is_qwen4(const qwasar_tokenizer *t) { return t && t->qwen4_chat; }
+
+const char *qwasar_chat_think_gap(const qwasar_tokenizer *t) {
+    return t && t->qwen4_chat ? "" : "\n\n";
+}
+
 /* Opens an assistant turn and its reasoning block. */
 static void qw_put_generation_prompt(qw_chat *c, const qwasar_chat_options *opts) {
     qw_put_id(c, c->im_start);
     qw_put_str(c, "assistant\n");
     qw_put_id(c, c->think_open);
-    if (opts->enable_thinking) {
+    if (c->t->qwen4_chat) {
+        if (!opts->enable_thinking) qw_put_id(c, c->think_close);
+    } else if (opts->enable_thinking) {
         qw_put_str(c, "\n");
     } else {
         qw_put_str(c, "\n\n");
@@ -1012,6 +1080,21 @@ int32_t *qwasar_render_tool_results(const qwasar_tokenizer *t, const char *const
     qw_chat c;
     *out_n = 0;
     if (n < 1 || !qw_chat_init(&c, t, err, sizeof err)) return NULL;
+    if (t->qwen4_chat) {
+        /* Close the assistant turn, then one "tool" turn per result. */
+        qw_put_id(&c, c.im_end);
+        qw_put_str(&c, "\n");
+        for (int32_t i = 0; i < n; i++) {
+            qw_put_id(&c, c.im_start);
+            qw_put_str(&c, "tool\n");
+            qw_put_str(&c, results[i] ? results[i] : "");
+            qw_put_str(&c, "\n");
+            qw_put_id(&c, c.im_end);
+            qw_put_str(&c, "\n");
+        }
+        qw_put_generation_prompt(&c, opts);
+        return qw_chat_take(&c, out_n);
+    }
     if (c.tr_open < 0 || c.tr_close < 0) return NULL;
 
     /* Close the assistant turn the model left open when it stopped at
@@ -1064,6 +1147,84 @@ int32_t *qwasar_render_user_turn(const qwasar_tokenizer *t, const char *text,
     return qw_chat_take(&c, out_n);
 }
 
+/* Qwen4's template over an initialised `c`; see "Qwen4's template" above. */
+static int32_t *qw4_apply_chat_template(qw_chat *c, const qwasar_message *msgs, int32_t n_msgs,
+                                        const qwasar_chat_options *opts,
+                                        int32_t *out_n, char *err, size_t errcap) {
+    qw_put_id(c, c->im_start);
+    qw_put_str(c, "system\nReasoning effort is set to ");
+    qw_put_str(c, qw4_effort(opts));
+    qw_put_str(c, ".");
+    if (opts->n_tools > 0 && opts->tools) {
+        qw_put_str(c, "\n\n");
+        qw_put_template(c, QW4_TOOLS_HEAD);
+        for (int32_t i = 0; i < opts->n_tools; i++) {
+            qw_put_str(c, opts->tools[i]);
+            qw_put_str(c, "\n");
+        }
+        qw_put_template(c, QW4_TOOLS_TAIL);
+    }
+    qw_put_id(c, c->im_end);
+    qw_put_str(c, "\n");
+
+    for (int32_t i = 0; i < n_msgs; i++) {
+        const qwasar_message *m = &msgs[i];
+        const char *content = m->content ? m->content : "";
+        const bool system = !strcmp(m->role, "system") || !strcmp(m->role, "developer");
+
+        if (system || !strcmp(m->role, "user")) {
+            /* The engine's callers pass a system message always, empty when
+             * the user gave none: an empty one is no turn. */
+            if (system && !*content) continue;
+            qw_put_id(c, c->im_start);
+            qw_put_str(c, system ? "system\n" : "user\n");
+            const int32_t pad = m->vision_is_video ? c->video_pad : c->image_pad;
+            for (int32_t k = 0; !system && k < m->n_image_tokens; k++) {
+                if (k == 0) qw_put_id(c, c->vision_start);
+                qw_put_id(c, pad);
+                if (k + 1 == m->n_image_tokens) qw_put_id(c, c->vision_end);
+            }
+            qw_put_str(c, content);
+            qw_put_id(c, c->im_end);
+            qw_put_str(c, "\n");
+        } else if (!strcmp(m->role, "assistant")) {
+            size_t off, len, roff, rlen;
+            qw_trim(m->content, &off, &len);
+            qw_trim(m->reasoning, &roff, &rlen);
+            qw_put_id(c, c->im_start);
+            qw_put_str(c, "assistant\n");
+            qw_put_id(c, c->think_open);
+            if (rlen) qw_put_text(c, m->reasoning + roff, rlen);
+            qw_put_id(c, c->think_close);
+            qw_put_text(c, m->content + off, len);
+            if (m->tool_calls && *m->tool_calls) qw_put_template(c, m->tool_calls);
+            /* A prefilled final turn stays open for the model to continue. */
+            if (opts->continue_final_message && i + 1 == n_msgs) break;
+            qw_put_id(c, c->im_end);
+            qw_put_str(c, "\n");
+        } else if (!strcmp(m->role, "tool")) {
+            qw_put_id(c, c->im_start);
+            qw_put_str(c, "tool\n");
+            qw_put_str(c, content);
+            qw_put_str(c, "\n");
+            qw_put_id(c, c->im_end);
+            qw_put_str(c, "\n");
+        } else {
+            snprintf(err, errcap, "unknown message role '%s'", m->role);
+            qw_chat_drop(c);
+            return NULL;
+        }
+    }
+
+    const bool continuing = opts->continue_final_message
+                          && !strcmp(msgs[n_msgs - 1].role, "assistant");
+    if (opts->add_generation_prompt && !continuing) qw_put_generation_prompt(c, opts);
+
+    int32_t *out = qw_chat_take(c, out_n);
+    if (!out) snprintf(err, errcap, "out of memory encoding the prompt");
+    return out;
+}
+
 int32_t *qwasar_apply_chat_template(const qwasar_tokenizer *t,
                                     const qwasar_message *msgs, int32_t n_msgs,
                                     const qwasar_chat_options *opts,
@@ -1081,6 +1242,7 @@ int32_t *qwasar_apply_chat_template(const qwasar_tokenizer *t,
 
     qw_chat c;
     if (!qw_chat_init(&c, t, err, errcap)) return NULL;
+    if (t->qwen4_chat) return qw4_apply_chat_template(&c, msgs, n_msgs, opts, out_n, err, errcap);
 
     const char *reasoning = qw_reasoning_text(opts);
     const bool has_system = !strcmp(msgs[0].role, "system");
