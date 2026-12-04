@@ -69,9 +69,27 @@ public enum ToolPolicy {
         case "Bash":
             guard let command = call.argument("command") else { return .allow }
             return shell(command, ctx, cwd: ctx.root, depth: 0)
+        case "Read", "Grep", "Glob":
+            // A read outside the project asks (§16.3).  Glob's pattern may
+            // itself be an absolute path.
+            var v = Verdict.allow
+            var raws = [call.argument("file_path") ?? call.argument("path")]
+            if call.name == "Glob", let pattern = call.argument("pattern"),
+               pattern.hasPrefix("/") || pattern.hasPrefix("~") {
+                let parts = pattern.split(separator: "/", omittingEmptySubsequences: false)
+                let cut = parts.firstIndex { $0.contains(where: { "*?[{".contains($0) }) } ?? parts.count
+                let dir = parts[..<cut].joined(separator: "/")
+                raws.append(dir.isEmpty ? "/" : dir)
+            }
+            for raw in raws {
+                guard let raw, let abs = HostBackend.absolutePath(raw, workDir: ctx.root, home: ctx.home)
+                else { continue }
+                v += reading(Paths.physical(abs), ctx)
+            }
+            return v
         default:
-            // Read, Glob, Grep, TodoWrite, AskUserQuestion; an unknown name
-            // is the executor's to refuse.
+            // TodoWrite, AskUserQuestion; an unknown name is the executor's
+            // to refuse.
             return .allow
         }
     }
@@ -227,6 +245,39 @@ public enum ToolPolicy {
                        grant: ContainmentGrant(paths: [path]))
     }
 
+    /// A read of `path`, canonical.  The project, the scratch areas and the
+    /// devices are read without a question; any other path asks.  A path
+    /// the shell computes is not seen, as with the secrets tripwire.
+    static func reading(_ path: String, _ ctx: PolicyContext) -> Verdict {
+        if Paths.within(path, ctx.root) || path.hasPrefix("/dev/") { return .allow }
+        if ctx.scratch.contains(where: { Paths.within(path, $0) }) { return .allow }
+        return .asking("reads outside the project: \(shown(path, ctx))")
+    }
+
+    static func reading(_ path: String?, _ ctx: PolicyContext) -> Verdict {
+        path.map { reading($0, ctx) } ?? .allow
+    }
+
+    static func reading(_ words: [ShellWord], _ ctx: PolicyContext, cwd: String?) -> Verdict {
+        words.reduce(Verdict.allow) { $0 + reading(path($1, cwd), ctx) }
+    }
+
+    /// Read-only commands whose operands are not files.
+    static let operandsAreNotFiles: Set<String> = [
+        "echo", "printf", "pwd", "true", "false", ":", "basename", "dirname", "date", "printenv", "uname",
+        "whoami", "id", "groups", "hostname", "seq", "sleep", "wait", "export", "set", "unset", "shift", "read",
+        "exit", "return", "local", "declare", "typeset", "unalias", "hash", "ulimit", "umask", "trap", "getconf",
+        "locale", "sw_vers", "system_profiler", "vm_stat", "ps", "pgrep", "top", "iostat", "nproc", "arch",
+        "tput", "cal", "bc", "dc", "expr", "let", "units", "popd", "dirs", "history", "mktemp", "which",
+        "whereis", "type", "look", "mdfind", "lsof", "df", "tr", "sample", "leaks", "heap", "vmmap", "footprint",
+        "hyperfine",
+    ]
+    /// Read-only commands whose first operand is a pattern or a program.
+    static let firstOperandIsNotAFile: Set<String> = ["grep", "egrep", "fgrep", "rg", "ag", "ack", "jq", "yq"]
+    /// Read-only commands that read the working directory when given no path.
+    static let readsWorkingDirectory: Set<String> = ["ls", "tree", "du", "rg", "ag", "ack", "fd", "tokei", "cloc",
+                                                     "scc"]
+
     /// A write to a path a command computes at run time.
     static let unknownWrite = Verdict.asking("writes to a path computed when it runs",
                                              grant: ContainmentGrant(anywhere: true))
@@ -299,8 +350,10 @@ public enum ToolPolicy {
             let t = r.target.text
             if r.target.literal, t == "-" || (!t.isEmpty && t.allSatisfy(\.isNumber)) { return .allow }
             return writing(path(r.target, cwd), ctx)
+        case "<":
+            return reading(path(r.target, cwd), ctx)
         default:
-            return .allow       // reading
+            return .allow       // a here-document, a here-string, a descriptor
         }
     }
 
@@ -567,20 +620,24 @@ public enum ToolPolicy {
 
         case "cp", "ln", "install", "ditto", "gcp":
             if let t = value(of: "-t", in: args) ?? value(of: "--target-directory", in: args) {
-                return writing(path(t, cwd), ctx)
+                let sources = name == "ln" ? [] : operands(args, valued: ["-t", "--target-directory", "-S",
+                                                                          "--suffix", "-m", "-o", "-g", "-B"])
+                return writing(path(t, cwd), ctx) + reading(sources, ctx, cwd: cwd)
             }
             let ops = operands(args, valued: ["-S", "--suffix", "-m", "-o", "-g", "-B"])
             guard let dest = ops.last, ops.count >= (name == "ln" ? 1 : 2) else { return .allow }
-            return writing(path(dest, cwd), ctx)
+            // The sources are read; a link's target is only named.
+            let sources = name == "ln" ? [] : Array(ops.dropLast())
+            return writing(path(dest, cwd), ctx) + reading(sources, ctx, cwd: cwd)
 
         case "rsync":
             if args.contains(where: { $0.text.contains(":") || $0.text.hasPrefix("rsync://") }) {
                 return .asking("copies over the network (rsync)", grant: ContainmentGrant(network: true, anywhere: true))
             }
-            guard let dest = operands(args, valued: ["-e", "--rsh", "--exclude", "--include", "--filter",
-                                                     "-f", "--files-from", "--exclude-from"]).last
-            else { return .allow }
-            var v = writing(path(dest, cwd), ctx)
+            let rops = operands(args, valued: ["-e", "--rsh", "--exclude", "--include", "--filter",
+                                               "-f", "--files-from", "--exclude-from"])
+            guard let dest = rops.last else { return .allow }
+            var v = writing(path(dest, cwd), ctx) + reading(Array(rops.dropLast()), ctx, cwd: cwd)
             if flags(args).contains(where: { $0.hasPrefix("--delete") || $0 == "--remove-source-files" }) {
                 v += .asking("rsync deletes files")
             }
@@ -614,11 +671,12 @@ public enum ToolPolicy {
 
         case "sed", "gsed":
             let f = flags(args)
-            guard f.contains("i") || f.contains("--in-place") else { return .allow }
             let scripted = args.contains { $0.text == "-e" || $0.text == "-f" || $0.text.hasPrefix("--expression") }
             let ops = operands(args, valued: ["-e", "-f", "--expression", "--file"])
                 .filter { !$0.text.hasPrefix("-i") }
-            return ops.dropFirst(scripted ? 0 : 1).reduce(Verdict.allow) { $0 + writing(path($1, cwd), ctx) }
+            let files = Array(ops.dropFirst(scripted ? 0 : 1))
+            guard f.contains("i") || f.contains("--in-place") else { return reading(files, ctx, cwd: cwd) }
+            return files.reduce(Verdict.allow) { $0 + writing(path($1, cwd), ctx) }
 
         case "awk", "gawk", "nawk", "mawk":
             if args.contains(where: { $0.text == "-i" || $0.text.hasPrefix("--include") }) {
@@ -628,7 +686,12 @@ public enum ToolPolicy {
             if prog.contains("system") || prog.contains("|") || prog.contains(">") {
                 return .asking("the awk program runs commands or writes files")
             }
-            return .allow
+            // The operands after the program are the files awk reads; with
+            // -f the program is in a file and every operand is one.
+            let awkOps = operands(args, valued: ["-F", "-v", "-f"])
+            let programInFile = args.contains { $0.text == "-f" }
+            return reading(Array(awkOps.dropFirst(programInFile ? 0 : 1)).filter { !$0.text.contains("=") },
+                           ctx, cwd: cwd)
 
         case "dd":
             for a in args where a.text.hasPrefix("of=") {
@@ -650,6 +713,13 @@ public enum ToolPolicy {
             }
             if create, bundle.contains("f") {
                 return writing(operands(args.dropFirst()).first.map { path($0, cwd) } ?? nil, ctx)
+            }
+            // Listing: the archive is read.
+            if let a = value(of: "-f", in: args) ?? value(of: "--file", in: args) {
+                return reading(path(a, cwd), ctx)
+            }
+            if bundle.contains("f") {
+                return reading(operands(args.dropFirst()).first.map { path($0, cwd) } ?? nil, ctx)
             }
             return .allow
 
@@ -837,7 +907,16 @@ public enum ToolPolicy {
         if name == "sqlite3" {
             return operands(args).first.map { writing(path($0, cwd), ctx) } ?? .allow
         }
-        return .allow
+        if operandsAreNotFiles.contains(name) { return .allow }
+        // What the command reads: its path operands, or the working
+        // directory for a command that lists or searches it by default.
+        var ops = operands(args)
+        if firstOperandIsNotAFile.contains(name),
+           !args.contains(where: { ["-e", "-f", "--regexp", "--file"].contains($0.text) }) {
+            ops = Array(ops.dropFirst())
+        }
+        if ops.isEmpty, readsWorkingDirectory.contains(name) { return reading(cwd, ctx) }
+        return reading(ops, ctx, cwd: cwd)
     }
 
     static func builderCase(_ name: String, _ args: ArraySlice<ShellWord>, _ ctx: PolicyContext,
@@ -964,7 +1043,7 @@ public enum ToolPolicy {
             if ["-exec", "-execdir", "-ok", "-okdir"].contains(a.text) { inExec = true; continue }
             if !unfiltering.contains(a.text) { filtered = true }
         }
-        var v = Verdict.allow
+        var v = reading(roots, ctx, cwd: cwd)
         if rest.contains(where: { $0.text == "-delete" }) {
             v += deleting(roots, ctx, cwd: cwd, recursive: true, verb: "find -delete", filtered: filtered)
         }
@@ -1045,7 +1124,13 @@ public enum ToolPolicy {
                                      "verify-commit", "verify-tag", "check-ignore", "check-attr", "help", "version",
                                      "var", "range-diff", "cherry", "show-branch", "diff-tree", "diff-files",
                                      "diff-index", "fsck", "--version", "--help"]
-        if readOnly.contains(sub) { return v }
+        if readOnly.contains(sub) {
+            // git -C <dir> log: a repository outside the project is read.
+            if let dir, !Paths.within(dir, ctx.root), !["help", "version", "--version", "--help"].contains(sub) {
+                return v + reading(dir, ctx)
+            }
+            return v
+        }
 
         let mutating: Verdict
         switch sub {

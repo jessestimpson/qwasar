@@ -97,14 +97,14 @@ public enum SettingsKey: String, CaseIterable, Sendable {
             return "reasoning tokens a step may spend before the server closes its thinking and the model "
                 + "acts on what it has; 0 is no cap (default), 2048-4096 is a reasonable start"
         case .toolApproval:
-            return "ask (default): commands that delete, write outside the project, use the network, rewrite "
+            return "ask (default): calls that read or write outside the project, and commands that delete, use the network, rewrite "
                 + "git history, install software, or are unrecognised show the user a card first; trusted: they run "
                 + "without asking. Catastrophic commands are refused either way"
         case .toolContainment:
-            return "on (default): Bash runs in a sandbox that can write only the project, temp directories and "
-                + "toolchain caches, with no network unless an approved command needs it; off: commands run "
-                + "unconfined, as the user -- and then any allowed command, a build included, can reach the "
-                + "network unseen, so the secrets tripwire no longer covers what leaves"
+            return "off (default): commands run unconfined, as the user, with the network -- and then any "
+                + "allowed command, a build included, can reach the network unseen, so the secrets tripwire "
+                + "does not cover what leaves; on: Bash runs in a sandbox that can write only the project, temp "
+                + "directories and toolchain caches, with no network unless an approved command needs it"
         }
     }
 
@@ -211,7 +211,7 @@ public struct SessionSettings: Sendable, Equatable {
                                                  exploreNudgeAfter: 10,
                                                  thinkingBudget: 0,
                                                  toolApproval: .ask,
-                                                 toolContainment: true)
+                                                 toolContainment: false)
 
     public enum Layer: String, Sendable { case session, project, global, builtin = "built-in" }
 

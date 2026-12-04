@@ -151,6 +151,30 @@ enum ToolPolicySuite {
             "true", "", "   ", "# a comment",
         ] { f += sh(c, .allow) }
 
+        print("  -- reads outside the project: asked")
+        for c in [
+            "cat /etc/hosts", "cat ~/.zshrc", "cat ../other/a.c", "head -5 ~/notes.txt", "ls ~", "ls /",
+            "ls -la ~/Documents", "ls ..", "cd .. && ls", "cd ~ && ls", "cd /etc; cat hosts", "wc -l /etc/passwd",
+            "grep -r token ~", "grep foo /etc/hosts", "rg foo ~/other", "cd ~/other && rg foo",
+            "diff a.c ~/other/a.c", "stat ~/x", "file /usr/bin/true", "test -f ~/x", "[ -d /opt/x ]",
+            "sort < ~/list.txt", "while read l; do echo $l; done < /etc/hosts", "find ~ -name '*.c'",
+            "find /etc -type f", "find .. -name x", "cp ~/other/a.c .", "cp -r ~/other src/other",
+            "cp -t build ~/a ~/b", "rsync -a ~/other/ build/", "sed -n 1,5p /etc/hosts",
+            "awk '{print $1}' /etc/hosts", "tar tzf ~/a.tgz", "git -C ~/other log", "git -C .. status",
+            "jq .name ~/package.json", "xxd /etc/hosts | head", "cat src/a.c /etc/hosts",
+        ] { f += sh(c, .ask) }
+
+        print("  -- reads that stay in the project, the scratch areas or the devices: allowed")
+        for c in [
+            "cat /nonexistent/home/proj/README.md", "cat /nonexistent/tmp/a", "cat /dev/null", "ls /nonexistent/tmp",
+            "cat src/../README.md", "cd src && cat ../README.md", "grep /etc/hosts README.md", "grep -rn '/usr/lib' .",
+            "rg '~/x' src", "echo /etc/hosts", "echo ~", "printf '%s' /etc/x", "basename /etc/hosts",
+            "dirname ~/a/b", "which /usr/bin/true", "sort < a.txt", "find . -newer src/a.c",
+            "cp src/a.c build/a.c", "ln -s ~/tool build/tool", "sed -n 1,5p a.c", "awk -v n=/etc '{print n}' a.txt",
+            "git -C sub log", "git --version", "jq '.a | .b' a.json", "tar tzf build/a.tgz",
+            "cd /nonexistent/tmp && ls",
+        ] { f += sh(c, .allow) }
+
         print("  -- the default scratch areas")
         let defaults = PolicyContext(root: "/nonexistent/home/proj", home: "/nonexistent/home")
         f += sh("echo x > /tmp/scratch.txt", .allow, in: defaults)
@@ -190,9 +214,26 @@ enum ToolPolicySuite {
         f += edit("src/a.c", .allow)
         f += edit("~/.bashrc", .high)
         f += edit(".git/config", .ask)
-        f += check(ToolCall(name: "Read", arguments: ["file_path": "~/.ssh/id_ed25519"]), .allow, "Read ~/.ssh/id_ed25519")
-        f += check(ToolCall(name: "Grep", arguments: ["pattern": "x", "path": "/"]), .allow, "Grep /")
+        print("  -- Read, Grep and Glob: outside the project asks")
+        func read(_ p: String, _ want: Want) -> Int {
+            check(ToolCall(name: "Read", arguments: ["file_path": p]), want, "Read \(p)")
+        }
+        f += read("src/a.c", .allow)
+        f += read("/nonexistent/home/proj/src/a.c", .allow)
+        f += read("/nonexistent/tmp/scratch.txt", .allow)
+        f += read("~/.ssh/id_ed25519", .ask)
+        f += read("~/notes.txt", .ask)
+        f += read("/etc/hosts", .ask)
+        f += read("../other/a.c", .ask)
+        f += read("src/../../escape.txt", .ask)
+        f += check(ToolCall(name: "Grep", arguments: ["pattern": "x", "path": "/"]), .ask, "Grep /")
+        f += check(ToolCall(name: "Grep", arguments: ["pattern": "x", "path": "src"]), .allow, "Grep src")
+        f += check(ToolCall(name: "Grep", arguments: ["pattern": "/etc/x"]), .allow, "Grep with a pattern that looks like a path")
         f += check(ToolCall(name: "Glob", arguments: ["pattern": "**/*"]), .allow, "Glob **/*")
+        f += check(ToolCall(name: "Glob", arguments: ["pattern": "*.c", "path": "~/other"]), .ask, "Glob in ~/other")
+        f += check(ToolCall(name: "Glob", arguments: ["pattern": "/etc/**/*.conf"]), .ask, "Glob /etc/**/*.conf")
+        f += check(ToolCall(name: "Glob", arguments: ["pattern": "/nonexistent/home/proj/src/*.c"]), .allow,
+                   "Glob with an absolute pattern in the project")
         return f
     }
 
@@ -491,11 +532,12 @@ enum ToolPolicySuite {
                             approver: { r in tAsked.add(r); return .decline(reason: nil) })
         _ = g.run(bashCall("curl https://a.invalid"))
         f += TestMain.check(tAsked.all.isEmpty && b.log.count == 1, "before any secret, a standing approval holds")
-        _ = g.run(ToolCall(name: "Read", arguments: ["file_path": "~/.ssh/id_ed25519"]))
-        f += TestMain.check(ledger.all == ["~/.ssh/id_ed25519"], "reading a secret is recorded once it has run")
+        // A secret in the project: a read outside it would itself ask.
+        _ = g.run(ToolCall(name: "Read", arguments: ["file_path": "certs/server.key"]))
+        f += TestMain.check(ledger.all == ["certs/server.key"], "reading a secret is recorded once it has run")
         out = g.run(bashCall("curl https://a.invalid"))
         f += TestMain.check(tAsked.all.count == 1 && tAsked.all[0].high
-                            && tAsked.all[0].reasons.contains { $0.contains("~/.ssh/id_ed25519") }
+                            && tAsked.all[0].reasons.contains { $0.contains("certs/server.key") }
                             && b.log.count == 2 && out.contains("declined"),
                             "after it, the same curl asks, flagged high, naming the secret -- and declined, never runs")
         _ = g.run(bashCall("make test"))

@@ -141,7 +141,12 @@ login shell's environment — the app starts your shell as a login shell once
 per project, the way Terminal would, and takes its PATH and variables, so
 Homebrew, mise, cargo and the project's own pinned toolchain are all there.
 Relative paths are the project's; absolute paths work too. Nothing is
-confined. The session is told so, and told not to do anything destructive or
+confined by default, and commands have the network. The setting
+`tool_containment on` runs Bash in a sandbox that can write only the
+project, temp directories and toolchain caches, with no network unless an
+approved command needs it. With `tool_approval ask` (the default), a call
+that reads or writes outside the project folder shows an approval card
+first. The session is told so, and told not to do anything destructive or
 irreversible you did not ask for — but that is an instruction, not a wall:
 a coding agent reads files it did not write, and any of them can carry
 instructions aimed at the model. Review its changes with your own

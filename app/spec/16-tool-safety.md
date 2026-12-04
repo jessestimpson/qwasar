@@ -101,9 +101,42 @@ comparison is case-insensitive, as APFS usually is.
 | anywhere else | ask |
 | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/LaunchAgents`, shell rc files, `/etc`, `/Library`, `/System` | ask, high risk |
 
-Read stays allowed everywhere, as the user framed it. It does feed §16.4:
-a Read of a known-secret path (`~/.ssh/*`, `.env*`, `*.pem`, `~/.aws`,
-`~/.netrc`, keychain exports) marks the session **tainted**.
+A Read of a known-secret path (`~/.ssh/*`, `.env*`, `*.pem`, `~/.aws`,
+`~/.netrc`, keychain exports) marks the session **tainted** (§16.4).
+
+#### Reads outside the project (2026-12-04)
+
+Read was allowed everywhere until 2026-12-04. A read outside the project
+now asks. The reason on the card is "reads outside the project: <path>".
+
+| read target | verdict |
+|---|---|
+| inside the project root | allow |
+| the scratch areas (`$TMPDIR`, `/tmp`) and `/dev/*` | allow |
+| anywhere else | ask |
+
+The check covers:
+
+- Read, Grep and Glob, by the path argument. An absolute Glob pattern is
+  judged by its directory up to the first wildcard.
+- Bash commands of the read-only table (`cat`, `ls`, `grep`, `stat`, ...),
+  by the path operands. A command that lists or searches the working
+  directory by default (`ls`, `tree`, `du`, `rg`, `fd`) is judged by the
+  working directory when it has no path operand, so `cd ~ && ls` asks.
+- The `<` redirection.
+- The roots of `find`, the sources of `cp`, `install`, `ditto` and `rsync`,
+  the file operands of `sed` and `awk`, the archive of a `tar` listing, and
+  a read-only `git -C <dir>` command.
+
+The check does not cover:
+
+- a path that the shell computes (`cat "$F"`), as with every other rule;
+- the files that a build, a compiler or an interpreter reads by itself;
+- the operands of commands that do not read files (`echo`, `basename`);
+- the pattern operand of `grep`, `rg`, `ag`, `ack`, `jq` and `yq`.
+
+Containment does not enforce the check: the Seatbelt profile of §16.5
+allows reads outside the project.
 
 #### Bash
 
@@ -222,9 +255,12 @@ same mechanism Codex CLI and Claude Code use on macOS:
 - An **approved** `.ask` runs with the profile widened to exactly what was
   approved: network for an approved `curl`, one outside path for an
   approved `cp`. It is never fully unsandboxed by default.
-- A project setting (`tool_containment`: `on` | `off`, default `on`) lets a
-  person turn it off for a project that cannot live with it, with the same
-  three-layer overlay rule as §8.5.
+- A setting (`tool_containment`: `on` | `off`) turns containment on or off
+  for a session, a project or every project, with the same three-layer
+  overlay rule as §8.5. The default was `on` until 2026-12-04. The default
+  is now `off`: a session has the network without an approval, and Bash is
+  not confined. The secrets tripwire of §16.6 then does not cover what an
+  allowed command sends.
 
 #### As built (2026-10-13), and what measuring it changed
 
