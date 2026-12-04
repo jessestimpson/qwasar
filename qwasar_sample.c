@@ -239,6 +239,92 @@ void qwasar_presence_free(qwasar_presence *p) {
     p->n = 0;
 }
 
+/* The repetition lock -- see qwasar.h.  A model that cannot resolve a prompt
+ * sometimes locks onto a cycle, drawing from a small fixed vocabulary -- "OK.
+ * Go. Writing." round and round -- instead of answering.  What separates a
+ * lock from legitimate repetition is persistence, and that is what this
+ * measures: count the distinct tokens in the last QW_LOCK_WINDOW; a reply
+ * that has used no more than QW_LOCK_BUDGET of them across that entire span
+ * has stopped bringing anything new and is replaying itself.  A burst the
+ * model then abandons leaves the window mostly new tokens and clears; only a
+ * cycle that fills the window trips it.  The constants are the tuning knobs
+ * -- lower the budget to tolerate more repetitive structure, widen the window
+ * to judge a longer stretch, lower the penalty to push more gently. */
+
+/* The distinct tokens of the window, into `out` if given, stopping at `most`
+ * -- the caller only ever asks whether there are more than the budget. */
+static int32_t toklog_distinct(const qwasar_toklog *l, int32_t *out, int32_t most) {
+    const int32_t s = l->n > QW_LOCK_WINDOW ? l->n - QW_LOCK_WINDOW : 0;
+    int32_t distinct = 0;
+    for (int32_t i = s; i < l->n && distinct <= most; i++) {
+        bool fresh = true;
+        for (int32_t j = s; j < i; j++)
+            if (l->id[j] == l->id[i]) { fresh = false; break; }
+        if (!fresh) continue;
+        if (out && distinct < most) out[distinct] = l->id[i];
+        distinct++;
+    }
+    return distinct;
+}
+
+bool qwasar_toklog_locked(const qwasar_toklog *l) {
+    if (l->n < QW_LOCK_WINDOW) return false;       /* too little history to judge yet */
+    return toklog_distinct(l, NULL, QW_LOCK_BUDGET) <= QW_LOCK_BUDGET;
+}
+
+bool qwasar_toklog_escalating(const qwasar_toklog *l) { return l->n < l->until; }
+
+/* The lock is judged here, as each token arrives, so the cycle is on record
+ * -- which tokens, and until when they are held down -- by the time anything
+ * asks.  A lock found once the last one's hold has run out is a new one, a
+ * relapse, and holds a window longer. */
+bool qwasar_toklog_add(qwasar_toklog *l, int32_t tok) {
+    if (tok < 0) return true;                  /* nothing to remember */
+    if (l->n == l->cap) {
+        int32_t cap = l->cap ? l->cap * 2 : 256;
+        int32_t *id = realloc(l->id, (size_t)cap * sizeof *id);
+        if (!id) return false;
+        l->id = id;
+        l->cap = cap;
+    }
+    l->id[l->n++] = tok;
+    if (qwasar_toklog_locked(l)) {
+        if (l->n > l->until) l->locks++;
+        l->until = l->n + QW_LOCK_WINDOW * l->locks;
+        /* The cycle is what recurs within the window.  A token there once is
+         * not it -- most likely the reply's first step off, which is the last
+         * thing to hold down. */
+        int32_t cand[QW_LOCK_BUDGET];
+        const int32_t nc = toklog_distinct(l, cand, QW_LOCK_BUDGET);
+        l->n_cyc = 0;
+        for (int32_t i = 0; i < nc; i++) {
+            int32_t c = 0;
+            for (int32_t j = l->n - QW_LOCK_WINDOW; j < l->n; j++) c += l->id[j] == cand[i];
+            if (c > 1) l->cyc[l->n_cyc++] = cand[i];
+        }
+    }
+    return true;
+}
+
+/* Each token of the cycle is marked down by the penalty times its count over
+ * the whole reply: at most QW_LOCK_BUDGET passes over it -- nothing beside
+ * the forward pass that follows. */
+void qwasar_toklog_escalate(const qwasar_toklog *l, float *logits, int32_t vocab) {
+    if (!qwasar_toklog_escalating(l)) return;
+    for (int32_t i = 0; i < l->n_cyc; i++) {
+        const int32_t t = l->cyc[i];
+        if (t >= vocab) continue;
+        int32_t count = 0;
+        for (int32_t j = 0; j < l->n; j++) count += l->id[j] == t;
+        logits[t] -= QW_LOCK_PENALTY * (float)count;
+    }
+}
+
+void qwasar_toklog_free(qwasar_toklog *l) {
+    free(l->id);
+    memset(l, 0, sizeof *l);
+}
+
 /* Whether any filter is on, given `n` live logits: off, every entry point
  * takes the streaming no-filter path, so they share the same law. */
 static bool qw_filtering(const qwasar_sampling *sp, int32_t n) {

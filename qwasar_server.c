@@ -973,6 +973,11 @@ static void handle_completion(server *sv, conn *c, const qj_doc *d, bool anthrop
                 g.n_gen, decode_s, srv_rate(g.n_gen, decode_s), why,
                 ok ? "" : ": ", ok ? "" : err, t_decode - t_start, qw_now() - t_start);
     }
+    if (ok && g.thinking_looped)
+        qw_log("  reasoning went back to its cycle and was closed");
+    if (ok && g.n_locked)
+        qw_log("  the reply locked onto a cycle; %d of its %d tokens were drawn under the "
+               "escalated penalty", g.n_locked, g.n_gen);
     if (ok && g.cancelled) {
         /* Nobody is listening: drop the connection rather than write a reply. */
         c->dead = true;

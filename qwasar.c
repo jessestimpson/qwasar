@@ -2214,8 +2214,13 @@ int32_t qwasar_engine_kv_host_tokens(const qwasar_engine *e) { return e->kv_host
 
 int32_t qwasar_vocab_size(const qwasar_engine *e) { return e->config.vocab_size; }
 
-/* "Small" is narrower than the 27B's 5120: Qwen3.5's 9B, 4B, 2B and 0.8B. */
+/* "Small" is narrower than the 27B's 5120: Qwen3.5's 9B, 4B, 2B and 0.8B.
+ * The Qwen4 MoE (35B-A3B) is small in the way that matters here too -- 3B
+ * active parameters -- and its model card recommends the same 1.5: without a
+ * penalty it loops in long reasoning.  The wider models (27B, Flash-Next) get
+ * 0, and their sampling is as it was. */
 float qwasar_default_presence_penalty(const qwasar_engine *e) {
+    if (e->config.qwen4_moe) return 1.5f;
     return e->config.family == QW_FAMILY_QWEN3_5 && e->config.hidden_size < 5120 ? 1.5f : 0.0f;
 }
 int32_t qwasar_n_layers  (const qwasar_engine *e) { return e->config.num_hidden_layers; }

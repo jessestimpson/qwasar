@@ -305,6 +305,17 @@ typedef struct {
     bool    call_in_reasoning;
     /* The reasoning reached sampling.thinking_budget and was closed for it. */
     bool    thinking_capped;
+    /* The reasoning locked onto a cycle, was pushed off, and went back
+     * (QW_LOCK_RELAPSES), and was closed for that, the same way. */
+    bool    thinking_looped;
+    /* Tokens drawn under the escalated penalty, because the reply had locked
+     * onto a repeating cycle -- the same few tokens over and over ("OK. Go.
+     * Writing." round and round) -- and was being pushed off it
+     * (qwasar_toklog).  The step is not ended for it, and no stop reason
+     * says so: this is for the log.  A window or two is a lock met and
+     * broken; a number near the reply's length is a reply that kept going
+     * back. */
+    int32_t n_locked;
     /* The step's first token as sampled, for the log: its probability at
      * T=1 over the whole vocabulary, and the most likely token's. */
     int32_t first_token, first_top;

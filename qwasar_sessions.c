@@ -997,7 +997,6 @@ static const float *cap_thinking(qw_store *st, qw_sess *s, int32_t think_close, 
         chan_send(rc, true, rc->shown.len, on_delta, ud);
         out->n_gen += n;
         out->n_reasoning += n_note;
-        out->thinking_capped = true;
         logits = qwasar_session_eval(s->h, ids, n, err, cap);
         if (logits && !s->compat && !s->aside) tokens_append(s, ids, n);
     } else {
@@ -1030,6 +1029,7 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
     int ws_after_call = 0;
     str name = { 0 };
     channel rc = { 0 }, tc = { 0 };
+    qwasar_toklog log = { 0 };
 
     qwasar_presence pres;
     if (!qwasar_presence_init(&pres, vocab, sp->presence_penalty < 0.0f
@@ -1038,13 +1038,9 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
         snprintf(err, cap, "out of memory");
         return false;
     }
-    float *masked = NULL;
-    if ((go->tools == QW_TOOLS_NONE && call_open >= 0)
-        || (go->tools == QW_TOOLS_FORCE && !go->force_name)
-        || pres.penalty > 0.0f) {
-        masked = malloc(sizeof *masked * (size_t)vocab);
-        if (!masked) { qwasar_presence_free(&pres); snprintf(err, cap, "out of memory"); return false; }
-    }
+    /* Always: any reply may lock, and the escalated penalty needs a copy. */
+    float *masked = malloc(sizeof *masked * (size_t)vocab);
+    if (!masked) { qwasar_presence_free(&pres); snprintf(err, cap, "out of memory"); return false; }
 
     for (int32_t i = 0; i < max_tokens; i++) {
         if (reasoning && sp->thinking_budget > 0 && out->n_reasoning >= sp->thinking_budget
@@ -1052,6 +1048,18 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
             logits = cap_thinking(st, s, think_close, &rc, on_delta, ud, out, err, cap);
             if (!logits) { ok = false; break; }
             reasoning = false;
+            out->thinking_capped = true;
+        }
+        /* Reasoning that has gone back to its cycle after being pushed off it
+         * is closed the same way: the escalated penalty has had its turn, and
+         * left alone the block would circle to the step's limit and end with
+         * no answer at all.  The sentence fits as well here -- the model is
+         * told to answer from what it has. */
+        if (reasoning && think_close >= 0 && log.locks >= QW_LOCK_RELAPSES) {
+            logits = cap_thinking(st, s, think_close, &rc, on_delta, ud, out, err, cap);
+            if (!logits) { ok = false; break; }
+            reasoning = false;
+            out->thinking_looped = true;
         }
         if (go->tools == QW_TOOLS_FORCE && !reasoning && !forced) {
             forced = in_call = true;
@@ -1060,7 +1068,7 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
             naming = !go->force_name;
         }
         const float *lp = logits;
-        if (go->tools == QW_TOOLS_NONE && masked) {
+        if (go->tools == QW_TOOLS_NONE && call_open >= 0) {
             memcpy(masked, logits, sizeof *masked * (size_t)vocab);
             masked[call_open] = -1e30f;
             lp = masked;
@@ -1082,6 +1090,20 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
             if (lp != masked) memcpy(masked, logits, sizeof *masked * (size_t)vocab);
             qwasar_presence_apply(&pres, masked);
             lp = masked;
+        }
+        /* Stuck in a cycle: push the reply off it rather than end the step --
+         * ending it cut short turns that were repeating themselves for a
+         * reason, mid-thought.  Judged on what the reply has produced so far,
+         * every token, and held a while after the window has widened, so the
+         * reply is not let straight back to the cycle it just left.
+         * Not inside a tool call: its arguments are data, where a run of one
+         * value is as likely meant as not, and a call steered off its own
+         * syntax is worse than one that runs long. */
+        if (!in_call && qwasar_toklog_escalating(&log)) {
+            if (lp != masked) memcpy(masked, logits, sizeof *masked * (size_t)vocab);
+            qwasar_toklog_escalate(&log, masked, vocab);
+            lp = masked;
+            out->n_locked++;
         }
         /* Shutting down, or cancelled: the reply ends here, as if cut by its
          * budget, so the engine is free. */
@@ -1121,7 +1143,11 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
         size_t len = 0;
         bool special = false;
         const char *bytes = qwasar_token_bytes(st->tok, next, &len, &special);
-        if (!special) qwasar_presence_add(&pres, next);
+        if (!special) {
+            qwasar_presence_add(&pres, next);
+            /* Out of memory here costs the lock its newest token, no more. */
+            qwasar_toklog_add(&log, next);
+        }
 
         if (naming && bytes && len) {
             str_add(&name, bytes, len);
@@ -1215,6 +1241,7 @@ bool qw_generate(qw_store *st, qw_sess *s, const float *logits, const qwasar_sam
     }
     free(masked);
     qwasar_presence_free(&pres);
+    qwasar_toklog_free(&log);
     str_free(&name);
     str_free(&rc.shown);
     str_free(&tc.shown);
@@ -1767,6 +1794,11 @@ static bool run_step(qw_store *st, qw_sess *s, int32_t *fresh, int32_t n_fresh,
     if (g.thinking_capped)
         qw_log("  %s: step %d: reasoning reached its %d-token budget and was closed", s->id, s->step,
                sp->thinking_budget);
+    if (g.thinking_looped)
+        qw_log("  %s: step %d: reasoning went back to its cycle and was closed", s->id, s->step);
+    if (g.n_locked)
+        qw_log("  %s: step %d: the reply locked onto a cycle; %d of its %d tokens were drawn under the "
+               "escalated penalty", s->id, s->step, g.n_locked, g.n_gen);
     if (st->verbose)
         qw_log("  %s: step %d: %d tokens prefilled in %.2fs, %d generated in %.2fs (%.1f tok/s), %s",
                s->id, s->step, n_fresh, prefill_s, g.n_gen, decode_s,

@@ -234,8 +234,19 @@ and placed in the turn; a model without the capability refuses them with
 fields take the model's own generation defaults, `seed` 0 means the clock.
 `presence_penalty` is subtracted once from the logit of every content token
 the step has already produced (control tokens such as `<tool_call>` are
-exempt); absent, it is 1.5 for the small Qwen3.5 models, whose reasoning
-otherwise tends to loop, and 0 for the rest.
+exempt); absent, it is 1.5 for the small Qwen3.5 models and the Qwen4 MoE,
+whose reasoning otherwise tends to loop, and 0 for the rest.
+A flat penalty cannot break a loop once one has formed, so the server also
+watches for it, whatever `presence_penalty` is: when the last 64 content
+tokens hold no more than 16 distinct ones, each of those is marked down by
+1.5 for every time the step has produced it, until the reply has moved on
+and stayed away for 64 tokens (longer each time it goes back). Reasoning
+that goes back to its cycle after that is closed the way a spent
+`thinking_budget` closes it, and the step goes on to its answer. The
+step is not ended for it -- `stop` is whatever the reply came to -- and it is
+not applied inside a tool call's arguments. A step that repeats itself on
+purpose for that long (a wide table, a long run of one value) is pushed off
+its pattern too; the server's log says when this happened.
 `top_n_sigma` keeps only tokens whose logit is within that many standard
 deviations of the largest (arXiv 2411.07641) -- the same set at any
 temperature, so it is the filter to pair with a high one; 0, the default, is

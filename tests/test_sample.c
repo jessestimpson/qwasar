@@ -429,6 +429,145 @@ static void test_presence(void) {
     printf("  presence penalty        once per distinct token, zero is a no-op\n");
 }
 
+static void test_toklog(void) {
+    /* A cycle drawn from four tokens. */
+    static const int32_t cyc[4] = { 100, 101, 102, 103 };
+    qwasar_toklog l;
+    memset(&l, 0, sizeof l);
+
+    /* Too little history to judge: not even a perfect cycle shorter than the
+     * window trips it -- a short reply is not punished for being short. */
+    for (int32_t i = 0; i < 7; i++) qwasar_toklog_add(&l, cyc[i & 3]);   /* 28 < QW_LOCK_WINDOW */
+    CHECK(l.n < QW_LOCK_WINDOW && !qwasar_toklog_locked(&l), "a short reply is judged on nothing");
+
+    /* That same cycle, carried well past the window and drawing only from those
+     * four tokens: stuck. */
+    while (l.n < 3 * QW_LOCK_WINDOW) qwasar_toklog_add(&l, cyc[l.n & 3]);
+    CHECK(qwasar_toklog_locked(&l), "a cycle that fills the window is locked");
+
+    /* The same burst of four, then a long run of genuinely new tokens: the model
+     * abandoned the pattern, so the window is mostly fresh and it is not locked.
+     * This is what a rule of dashes or a table header looks like to the detector. */
+    qwasar_toklog_free(&l);
+    memset(&l, 0, sizeof l);
+    for (int32_t i = 0; i < 2 * QW_LOCK_WINDOW; i++) qwasar_toklog_add(&l, cyc[i & 3]);  /* the burst */
+    for (int32_t i = 0; i < 2 * QW_LOCK_WINDOW; i++) qwasar_toklog_add(&l, 1000 + i);    /* then novel */
+    CHECK(!qwasar_toklog_locked(&l), "a burst the model abandons does not stick");
+
+    qwasar_toklog_free(&l);
+    printf("  repetition lock         windowed distinctness, not the tail alone\n");
+}
+
+/* A stand-in for a model with a habit, decoded greedily the way the
+ * generation loop does it: escalate, take the argmax, log it.  `pull` is the
+ * logit of the token the habit wants next -- the next of four in turn, for
+ * the first `habit` tokens -- and every other token sits at 0, save a moving
+ * preference for a fresh one that stands for whatever else the model had to
+ * say.  The habit ignores what has been written, which no model does: it
+ * comes back the moment it is allowed, so this is the worst case.  Returns
+ * how many of `n` tokens were not the one the model would have picked left
+ * alone; *escalated counts the tokens drawn under the escalated penalty. */
+static int32_t run_habit(float pull, int32_t habit, int32_t n, int32_t *escalated) {
+    enum { V = 4096 };
+    static const int32_t cyc[4] = { 100, 101, 102, 103 };
+    static float v[V];
+    qwasar_toklog l;
+    memset(&l, 0, sizeof l);
+    int32_t steered = 0;
+    *escalated = 0;
+    for (int32_t i = 0; i < n; i++) {
+        memset(v, 0, sizeof v);
+        v[1000 + i] = 1.0f;
+        if (i < habit) v[cyc[i & 3]] = pull;
+        const int32_t wanted = i < habit ? cyc[i & 3] : 1000 + i;
+        if (qwasar_toklog_escalating(&l)) (*escalated)++;
+        qwasar_toklog_escalate(&l, v, V);
+        int32_t next = 0;
+        for (int32_t t = 1; t < V; t++) if (v[t] > v[next]) next = t;
+        qwasar_toklog_add(&l, next);
+        if (next != wanted) steered++;
+    }
+    qwasar_toklog_free(&l);
+    return steered;
+}
+
+static void test_escalation(void) {
+    enum { V = 512 };
+    float v[V];
+    qwasar_toklog l;
+    memset(&l, 0, sizeof l);
+
+    /* The arithmetic.  Token 7 five times early in the reply, then a window of
+     * 62 fives and two more sevens: each is marked down by its count over the
+     * whole reply, not the window's -- and a token that has left the window
+     * is left alone however often the reply used it. */
+    for (int32_t i = 0; i < 5; i++) qwasar_toklog_add(&l, 7);
+    for (int32_t i = 0; i < 20; i++) qwasar_toklog_add(&l, 9);
+    for (int32_t i = 0; i < 200; i++) qwasar_toklog_add(&l, 200 + i);
+    memset(v, 0, sizeof v);
+    qwasar_toklog_escalate(&l, v, V);
+    CHECK(!qwasar_toklog_escalating(&l) && v[7] == 0.0f && v[9] == 0.0f,
+          "nothing is marked down before a lock, however frequent");
+    for (int32_t i = 0; i < QW_LOCK_WINDOW - 2; i++) qwasar_toklog_add(&l, 5);
+    qwasar_toklog_add(&l, 7);
+    qwasar_toklog_add(&l, 7);
+    CHECK(qwasar_toklog_locked(&l) && qwasar_toklog_escalating(&l), "two tokens fill the window");
+    qwasar_toklog_escalate(&l, v, V);
+    CHECK(fabsf(v[5] + QW_LOCK_PENALTY * (QW_LOCK_WINDOW - 2)) < 1e-3f, "once per recurrence (%g)", v[5]);
+    CHECK(fabsf(v[7] + QW_LOCK_PENALTY * 7) < 1e-3f, "counted over the whole reply (%g)", v[7]);
+    CHECK(v[9] == 0.0f, "a frequent token outside the window is untouched (%g)", v[9]);
+    CHECK(v[200] == 0.0f && v[6] == 0.0f, "as are the rest");
+
+    /* The reply moves on: the lock lifts once the window has widened past the
+     * budget, and the cycle's tokens -- those two, no others -- are held down
+     * for a window more. */
+    for (int32_t i = 0; i < QW_LOCK_BUDGET; i++) qwasar_toklog_add(&l, 300 + i);
+    CHECK(!qwasar_toklog_locked(&l) && qwasar_toklog_escalating(&l), "the lock lifts, the hold does not");
+    memset(v, 0, sizeof v);
+    qwasar_toklog_escalate(&l, v, V);
+    CHECK(v[5] < 0.0f && v[7] < 0.0f && v[300] == 0.0f, "the hold is on the cycle's tokens only");
+    for (int32_t i = 0; i < QW_LOCK_WINDOW; i++) qwasar_toklog_add(&l, 400 + i);
+    memset(v, 0, sizeof v);
+    qwasar_toklog_escalate(&l, v, V);
+    CHECK(!qwasar_toklog_escalating(&l) && v[5] == 0.0f && v[7] == 0.0f, "and runs out a window later");
+
+    /* One lock so far, however long it lasted.  The same cycle again, now
+     * the hold has run out, is a second -- the relapse a reasoning block is
+     * closed for -- and it is held for two windows, not one. */
+    CHECK(l.locks == 1, "a lock is counted once (%d)", l.locks);
+    for (int32_t i = 0; i < QW_LOCK_WINDOW; i++) qwasar_toklog_add(&l, i & 1 ? 5 : 7);
+    CHECK(l.locks == 2 && l.locks >= QW_LOCK_RELAPSES, "going back is a relapse (%d)", l.locks);
+    CHECK(l.until - l.n == 2 * QW_LOCK_WINDOW, "held longer the second time (%d)", l.until - l.n);
+    qwasar_toklog_free(&l);
+
+    /* The discrimination.  A habit 20 logits strong -- far more than a flat
+     * 1.5 could ever cost it -- that never lets up: left alone it is all 600
+     * tokens.  It locks at the window's end and is put down on the spot;
+     * each time its hold runs out it comes back, takes most of a window to
+     * be caught again, and is held longer.  So most of the reply is something
+     * else. */
+    int32_t esc = 0;
+    int32_t steered = run_habit(20.0f, 600, 600, &esc);
+    CHECK(esc > 0, "a sustained cycle escalates");
+    CHECK(steered > 400, "and is broken (%d of 600 tokens off the cycle)", steered);
+
+    /* The same pattern as a burst: 48 tokens of it -- twelve rounds, a rule
+     * of dashes -- and then the model moves on.  The window never fills, so
+     * nothing is escalated and every token is the one the model wanted. */
+    steered = run_habit(20.0f, 48, 600, &esc);
+    CHECK(esc == 0 && steered == 0,
+          "a brief burst followed by diverse text is untouched (%d escalated, %d steered)", esc, steered);
+
+    /* A burst long enough to lock is steered while it lasts, and what
+     * follows it is not: the hold touches only the cycle's tokens, which the
+     * model has finished with. */
+    steered = run_habit(20.0f, QW_LOCK_WINDOW + 16, 600, &esc);
+    CHECK(steered == 16, "only the cycle is steered, not the text after it (%d)", steered);
+    CHECK(esc > 16 && esc < 3 * QW_LOCK_WINDOW, "and the hold ends (%d escalated)", esc);
+
+    printf("  lock escalation         per recurrence on the cycle's tokens, held a window past the lock\n");
+}
+
 int main(void) {
     test_greedy();
     test_top_k();
@@ -440,6 +579,8 @@ int main(void) {
     test_rejection_law();
     test_top_n_sigma();
     test_presence();
+    test_toklog();
+    test_escalation();
     if (fails) { fprintf(stderr, "%d check(s) failed\n", fails); return 1; }
     printf("ok: sample\n");
     return 0;

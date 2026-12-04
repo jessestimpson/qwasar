@@ -349,10 +349,10 @@ typedef struct {
 void    qwasar_sampling_defaults(qwasar_sampling *sp);
 
 /* The presence penalty a reply gets when the caller does not set one.  Qwen's
- * small Qwen3.5 dense models (9B and below) loop in long reasoning without
- * one -- the reference implementation does the same -- and their model cards
- * recommend 1.5; the 27B and Flash-Next get 0, and their sampling is as it
- * was. */
+ * models that loop in long reasoning without a penalty -- the small Qwen3.5
+ * dense models (9B and below), and the Qwen4 MoE (35B-A3B, 3B active) -- get
+ * 1.5, the value their model cards recommend and the reference implementation
+ * uses; the 27B and Flash-Next get 0, and their sampling is as it was. */
 float   qwasar_default_presence_penalty(const qwasar_engine *e);
 
 /* OpenAI's presence_penalty: each token the reply has produced so far has
@@ -373,6 +373,69 @@ bool    qwasar_presence_init(qwasar_presence *p, int32_t vocab, float penalty);
 void    qwasar_presence_add(qwasar_presence *p, int32_t token);
 void    qwasar_presence_apply(const qwasar_presence *p, float *logits);
 void    qwasar_presence_free(qwasar_presence *p);
+
+/* The content tokens a reply has produced so far, in order -- the other half
+ * of the defence against a repetition loop.  A presence penalty cannot stop
+ * one: it is flat, so a high-probability word stays cheaper than any fresh one
+ * however many times it comes back.  The obvious repair, a penalty that grows
+ * with every recurrence (OpenAI's frequency_penalty), cannot be left on: at
+ * 1.5 a word used seven times is 10 logits down and gone for good, and
+ * ordinary prose uses its common words far more often than that.  So the
+ * growing penalty is kept for a reply that has locked on, and what tells a
+ * lock from a frequent word is persistence over a window, not the tail: a
+ * rule of dashes or a table header is a brief burst among otherwise diverse
+ * text and leaves the window mostly new tokens, while a cycle fills it.
+ *
+ * qwasar_toklog_locked is that test.  While it holds, the generation loop
+ * calls qwasar_toklog_escalate before sampling, and the reply runs on to its
+ * own end -- it is steered, never cut, so a turn that was repeating itself
+ * for a reason (a table, a quotation) loses a few tokens of its pattern
+ * rather than its tail.  Escalation takes QW_LOCK_PENALTY from each token
+ * that recurs in the locked window, once for every time the whole reply has
+ * produced it.  Only those tokens: they are the cycle, and a common word
+ * that is not part of it is left alone.  The whole reply's count rather than the
+ * window's: a cycle that survives one round comes back to a larger penalty,
+ * so none outlasts it.
+ *
+ * An off-cycle token or two widens the window past the budget and the lock
+ * lifts, but the cycle's tokens stay marked down for a while yet
+ * (qwasar_toklog_escalating): the context still holds dozens of copies of the
+ * cycle, and a model let straight back to them goes straight back.  The
+ * while is one window the first time -- long enough for the cycle to have
+ * left it -- and a window longer on each relapse.  After that only the flat
+ * penalty remains.
+ *
+ * Reasoning that locks again once its hold has run out (QW_LOCK_RELAPSES) has
+ * shown that steering does not free it, and the generation loop closes the
+ * block the way a spent thinking budget does, so the turn goes on to its
+ * answer instead of circling to the output limit -- which, for a session
+ * step that names none, is the whole of the window.  Only reasoning: there
+ * is something to go on to.  An answer that relapses is only steered again.
+ *
+ * Callers add only content tokens, as with qwasar_presence, so </think> and
+ * the end of the turn are never marked down -- under a lock they are the
+ * ways out.  The coefficient is its own constant, not the caller's
+ * presence_penalty: a client that sends presence_penalty 0, as OpenAI
+ * clients do by default, has declined the flat penalty, not asked to loop. */
+#define QW_LOCK_WINDOW  64     /* tokens of recent reply the test looks back over */
+#define QW_LOCK_BUDGET  16     /* a window with no more distinct tokens than this is a cycle */
+#define QW_LOCK_PENALTY 1.5f   /* per recurrence, while escalating */
+#define QW_LOCK_RELAPSES 2     /* locks at which a reasoning block is closed for it */
+typedef struct {
+    int32_t *id;
+    int32_t  n, cap;
+    int32_t  cyc[QW_LOCK_BUDGET];   /* the last locked window's recurring tokens */
+    int32_t  n_cyc;
+    int32_t  until;                 /* escalating while n < until */
+    int32_t  locks;                 /* separate locks so far */
+} qwasar_toklog;                    /* zero it to start */
+bool    qwasar_toklog_add(qwasar_toklog *l, int32_t tok);    /* false on allocation failure */
+bool    qwasar_toklog_locked(const qwasar_toklog *l);          /* stuck, over the whole window */
+bool    qwasar_toklog_escalating(const qwasar_toklog *l);      /* locked, or lately was */
+/* logits is [vocab].  A no-op unless escalating. */
+void    qwasar_toklog_escalate(const qwasar_toklog *l, float *logits, int32_t vocab);
+void    qwasar_toklog_free(qwasar_toklog *l);
+
 int32_t qwasar_sample(const float *logits, int32_t n, const qwasar_sampling *sp,
                       uint64_t *rng);
 

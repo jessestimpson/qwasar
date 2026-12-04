@@ -96,10 +96,14 @@ static int32_t argmax(const float *v, int32_t n) {
  * worst -- the same continuation always wins -- so it needs the penalty more
  * than sampling does.  `scratch` is [n]; untouched while nothing is seen. */
 static int32_t argmax_penalised(const float *v, int32_t n, const qwasar_presence *p,
-                                float *scratch) {
-    if (p->n == 0) return argmax(v, n);
+                                const qwasar_toklog *log, float *scratch) {
+    const bool locked = qwasar_toklog_escalating(log);
+    if (p->n == 0 && !locked) return argmax(v, n);
     memcpy(scratch, v, (size_t)n * sizeof *scratch);
     qwasar_presence_apply(p, scratch);
+    /* And a reply that has locked on regardless is pushed off its cycle, as
+     * the server's loop does (qwasar_toklog). */
+    if (locked) qwasar_toklog_escalate(log, scratch, n);
     return argmax(scratch, n);
 }
 
@@ -321,8 +325,9 @@ int main(int argc, char **argv) {
         presence = 0.0f;
     }
     qwasar_presence pres;
-    float *pen_scratch = presence > 0.0f ? malloc((size_t)vocab * sizeof *pen_scratch) : NULL;
-    if (!qwasar_presence_init(&pres, vocab, presence) || (presence > 0.0f && !pen_scratch)) {
+    qwasar_toklog replied = { 0 };  /* fed by the plain loop only, like the penalty */
+    float *pen_scratch = !spec ? malloc((size_t)vocab * sizeof *pen_scratch) : NULL;
+    if (!qwasar_presence_init(&pres, vocab, presence) || (!spec && !pen_scratch)) {
         fprintf(stderr, "qwasar: out of memory\n");
         return 1;
     }
@@ -361,7 +366,10 @@ int main(int argc, char **argv) {
             size_t len = 0;
             bool special = false;
             qwasar_token_bytes(tok, next, &len, &special);
-            if (!special) qwasar_presence_add(&pres, next);
+            if (!special) {
+                qwasar_presence_add(&pres, next);
+                if (!spec) qwasar_toklog_add(&replied, next);
+            }
         }
 
         if (spec) {
@@ -419,10 +427,11 @@ int main(int argc, char **argv) {
         logits = qwasar_session_eval(s, &next, 1, err, sizeof err);
         t_decode += now_sec() - t1;
         if (!logits) { fprintf(stderr, "\nqwasar: %s\n", err); return 1; }
-        next = argmax_penalised(logits, vocab, &pres, pen_scratch);
+        next = argmax_penalised(logits, vocab, &pres, &replied, pen_scratch);
     }
     printf("\n");
     qwasar_presence_free(&pres);
+    qwasar_toklog_free(&replied);
     free(pen_scratch);
 
     if (spec && rounds > 0)
