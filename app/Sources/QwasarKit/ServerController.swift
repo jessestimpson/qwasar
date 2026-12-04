@@ -75,6 +75,22 @@ public final class ServerController {
         set { UserDefaults.standard.set(newValue ?? 0, forKey: "serverLive") }
     }
 
+    /// The fractions of the GPU memory limit the menu offers for
+    /// `memoryReserve`.  The first is the server's default.
+    public static let memoryReserveChoices: [Double] = [0.85, 0.90, 0.92, 0.95]
+
+    /// The fraction of the GPU memory limit the server plans the context and
+    /// the live sessions for (`--reserve`).  nil -- the default -- is 0.85.
+    /// A larger fraction gives a longer context and leaves less memory for
+    /// other programs.  `contextOverride` takes precedence over it.
+    public var memoryReserve: Double? {
+        get {
+            let v = UserDefaults.standard.double(forKey: "serverReserve")
+            return Self.memoryReserveChoices.dropFirst().contains(v) ? v : nil
+        }
+        set { UserDefaults.standard.set(newValue ?? 0, forKey: "serverReserve") }
+    }
+
     /// Whether the OpenAI and Anthropic endpoints reason by default (off is
     /// `--no-think`; a request can still ask either way).  The app's own
     /// sessions choose for themselves when they open, so this is for other
@@ -151,6 +167,7 @@ public final class ServerController {
         if let stateDir { args += ["--state-dir", stateDir.path] }
         if let c = contextOverride { args += ["--ctx", String(c)] }
         if let l = liveSessionsOverride { args += ["--live", String(l)] }
+        if let r = memoryReserve { args += ["--reserve", String(format: "%.2f", r)] }
         if !apiThinking { args.append("--no-think") }
         p.arguments = args
         let pipe = Pipe()

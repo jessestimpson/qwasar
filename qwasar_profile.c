@@ -93,7 +93,7 @@ static int32_t context_fitting(double budget, int sessions, uint64_t fixed,
     return stepped < ceiling ? stepped : ceiling;
 }
 
-bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile *p,
+bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, qw_profile *p,
                        char *err, size_t errcap) {
     memset(p, 0, sizeof *p);
     char path[1300];
@@ -109,10 +109,12 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile 
     if (!text) text = root;
     char type[32] = "";
     qj_str_copy(&d, root, "model_type", type, sizeof type);
-    /* Qwen4 35B-A3B (qwen4_moe) has the Flash-Next architecture.  Its
-     * per-token cost is 28.3 KB and its fixed cost is below Flash-Next's, so
-     * the Flash-Next figures below are upper bounds for it. */
+    /* Qwen4 35B-A3B (qwen4_moe) has the Flash-Next architecture.  Its own
+     * figures are used at its own dimensions; another qwen4_moe size gets
+     * the Flash-Next figures. */
     const bool moe = !strncmp(type, "qwen4_moe", 9);
+    const bool a3b = moe && qj_int_or(&d, text, "hidden_size", 0) == 2048
+                  && qj_int_or(&d, text, "num_hidden_layers", 0) == 40;
     const bool flash = moe || !strncmp(type, "qwen4_exp", 9);
     snprintf(p->family, sizeof p->family, "%s", flash ? "qwen4_exp" : "qwen3_5");
     p->max_ctx = (int32_t)qj_int_or(&d, text, "max_position_embeddings", 262144);
@@ -127,7 +129,24 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile 
      * qwasar_flash_graph.c). */
     p->kv_per_token = flash ? 32 * 1024 : 64 * 1024;
     p->fixed = flash ? 1100000000ull : 351ull * 1024 * 1024;
-    p->reserve = 0.85;
+    /* Qwen4 35B-A3B, from the same allocations at a 1024-row chunk.
+     * Per token, 28,928 bytes:
+     *   20,480  KV cache: 10 layers x 2 heads x 256 x (K+V) x fp16
+     *    5,120  indexer keys: 10 layers x 128 x fp32
+     *    1,280  indexer block keys: a quarter of the indexer keys
+     *    1,024  attention mask: one byte per chunk row
+     *    1,024  block scores: 1024 rows x fp32 / 4 tokens per block
+     * Fixed, 762 MB, taken as 800 MB:
+     *    231 MB  scratch of qwasar_graph.c
+     *    464 MB  scratch of qwasar_flash_graph.c
+     *     66 MB  recurrent and convolution state of the 30 delta layers */
+    if (a3b) {
+        p->kv_per_token = 28928;
+        p->fixed = 800000000ull;
+    }
+    p->reserve = reserve > 0 ? reserve : 0.85;
+    if (p->reserve < 0.50) p->reserve = 0.50;
+    if (p->reserve > 0.98) p->reserve = 0.98;
 
     /* Zero is a failed read, not a weightless model: under a sandbox a
      * header may be unreadable in ways open() does not report.  The known

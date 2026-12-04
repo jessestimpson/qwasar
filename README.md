@@ -340,8 +340,9 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 | Prefill, 37-token prompt | ~105 t/s |
 | Decode | 35–36 t/s |
 | Memory the engine checks for | 22.2 GB |
-| Context the server chooses | 57,344 tokens, 1 live session |
+| Context the server chooses, by `--reserve` | 73,728 tokens at 0.85 (default); 122,880 at 0.90; 139,264 at 0.92; 163,840 at 0.95 |
 | The same 4,527-token prompt on Qwen3.8 27B (4,516 tokens) | prefill 53.8 t/s, decode 6.25 t/s |
+| A 67,944-token prompt in a 73,728-token context | prefill 184.3 t/s, decode 30.3 t/s; the first function name of the text is recalled |
 | Prefill at `--chunk` 512, 1024 (default), 2048, 4096 | 231.2, 247.6, 258.3, 249.4 t/s |
 
 ### Limitations
@@ -349,8 +350,9 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 * The engine output is not compared with a reference implementation on the
   released weights. No MLX build of the reference is installed on the test
   machine.
-* The rates are measured on one machine (M4, 32 GB) and on prompts of up to
-  4,551 tokens.
+* The rates are measured on one machine (M4, 32 GB).
+* The contexts at `--reserve` 0.90, 0.92 and 0.95 are the sizes the server
+  chooses. No session has been filled at those sizes.
 * The full window of 1,048,576 tokens is not tested. On the 32 GB M4 a
   session of that size fails at the first forward pass with a Metal
   out-of-memory error. A 262,144-token session runs.

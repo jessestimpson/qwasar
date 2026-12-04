@@ -41,7 +41,7 @@ typedef struct {
     uint64_t weights;           /* bytes the GPU holds: every tensor but the engram rows */
     uint64_t kv_per_token;      /* cache bytes a token costs, every cache included */
     uint64_t fixed;             /* per-session bytes that do not grow with context */
-    double   reserve;           /* fraction of the working set spent; 0.85 */
+    double   reserve;           /* fraction of the working set spent; 0.85 by default */
     int32_t  max_ctx;           /* the model's trained window */
     int32_t  ctx;               /* what a session gets */
     int      live;              /* how many may be live at once */
@@ -49,8 +49,9 @@ typedef struct {
 } qw_profile;
 
 /* Reads config.json and the shard headers under `model_path`; touches no
- * weights.  `working_set` 0 means ask Metal. */
-bool qw_profile_derive(const char *model_path, uint64_t working_set, qw_profile *out,
+ * weights.  `working_set` 0 means ask Metal.  `reserve` is the fraction of
+ * the working set to plan for, kept within 0.50 to 0.98; 0 means 0.85. */
+bool qw_profile_derive(const char *model_path, uint64_t working_set, double reserve, qw_profile *out,
                        char *err, size_t errcap);
 
 /* ---- the store ------------------------------------------------------------- */

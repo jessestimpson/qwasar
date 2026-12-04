@@ -1378,6 +1378,8 @@ static void usage(FILE *out) {
         "                      holds beside the weights, up to the model's window)\n"
         "      --live <n>      sessions kept in memory at once (default: from the\n"
         "                      same arithmetic; 1 on a 32 GB machine)\n"
+        "      --reserve <f>   fraction of the GPU memory limit to plan the context\n"
+        "                      and the live sessions for, 0.50 to 0.98 (default 0.85)\n"
         "      --state-dir <d> where sessions live (default\n"
         "                      ~/Library/Application Support/Qwasar; $QWASAR_STATE)\n"
         "      --token <t>     require Authorization: Bearer <t> on every request\n"
@@ -1444,6 +1446,7 @@ int main(int argc, char **argv) {
     }
     const char *host = "127.0.0.1";
     int port = 8080;
+    double reserve = 0;         /* 0: the profile's default */
     bool cors = false;
     bool exit_on_eof = false;
 
@@ -1454,6 +1457,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(a, "--ctx") && i + 1 < argc) so.ctx = atoi(argv[++i]);
         else if (!strcmp(a, "--live") && i + 1 < argc) so.live = atoi(argv[++i]);
+        else if (!strcmp(a, "--reserve") && i + 1 < argc) reserve = atof(argv[++i]);
         else if (!strcmp(a, "--state-dir") && i + 1 < argc) so.state_dir = argv[++i];
         else if (!strcmp(a, "--token") && i + 1 < argc) g_token = argv[++i];
         else if (!strcmp(a, "--max-tokens") && i + 1 < argc) sv.max_tokens = atoi(argv[++i]);
@@ -1485,7 +1489,7 @@ int main(int argc, char **argv) {
     /* The profile first: context is fixed when the engine loads, and the
      * profile is what decides it (API.md §4.1). */
     qw_profile prof;
-    if (!qw_profile_derive(opts.model_path, 0, &prof, err, sizeof err)) {
+    if (!qw_profile_derive(opts.model_path, 0, reserve, &prof, err, sizeof err)) {
         fprintf(stderr, "qwasar-server: %s\n", err);
         return 1;
     }

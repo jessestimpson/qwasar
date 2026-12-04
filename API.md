@@ -145,7 +145,9 @@ What a client needs before opening anything.
 `context` is the window every session gets, and `live_sessions` how many may
 be live at once. Both are derived by the server from the model and the
 machine (`PLAN-qwasar.md` §2.3 carries the arithmetic over from Crucible),
-not passed in by a client. `capabilities` is how the API generalises: a
+not passed in by a client. `profile.reserve` is the fraction of
+`working_set_bytes` the server plans for: 0.85 unless the server was started
+with `--reserve <f>` (0.50 to 0.98). `capabilities` is how the API generalises: a
 model with no reasoning channel says so and never emits `reasoning`; a
 server for a model whose cache can be truncated may say `"rewind": true` and
 accept the reserved field in §5.1. Nothing else in this document changes.

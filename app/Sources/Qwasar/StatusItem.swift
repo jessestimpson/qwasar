@@ -26,6 +26,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let portItem = NSMenuItem(title: "", action: #selector(choosePort), keyEquivalent: "")
     private let modelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let modelMenu = NSMenu()
+    private let memoryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let memoryMenu = NSMenu()
     private let thinkingItem = NSMenuItem(title: "Thinking for API Clients", action: #selector(toggleThinking),
                                           keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -58,6 +60,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(toggleItem)
         menu.addItem(portItem)
         menu.addItem(modelItem)
+        memoryItem.submenu = memoryMenu
+        menu.addItem(memoryItem)
         menu.addItem(thinkingItem)
         menu.addItem(withTitle: "Open Server Log", action: #selector(openLog), keyEquivalent: "l").target = self
         menu.addItem(loginItem)
@@ -124,6 +128,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         toggleItem.isEnabled = server.state != .stopping && (running || state.modelPath != nil)
         portItem.title = "Port: \(port)…"
         renderModels()
+        renderMemory()
         thinkingItem.state = server.apiThinking ? .on : .off
         thinkingItem.toolTip = "Whether the OpenAI and Anthropic endpoints reason before they answer "
                              + "when a request does not say (off starts the server with --no-think).  "
@@ -241,6 +246,42 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// The server reads it at launch, so a running one is restarted -- after
     /// the turn in flight, if the coding agent is mid-reply.
+    /// "Memory for Context: …" and its submenu: the fraction of the GPU
+    /// memory limit the server plans for.  Choosing one restarts the server.
+    private func renderMemory() {
+        let server = state.server
+        let choices = ServerController.memoryReserveChoices
+        let current = server.memoryReserve ?? choices[0]
+        memoryItem.title = "Memory for Context: \(Int((current * 100).rounded()))%"
+        var tip = "The share of this Mac's GPU memory limit that the server plans the context size "
+                + "for.  A larger share gives a longer context and leaves less memory for other "
+                + "programs; the server stops with an out-of-memory error if the memory runs out.  "
+        if let info = state.serverInfo { tip += "The context is \(info.context) tokens now.  " }
+        if server.contextOverride != nil { tip += "server_context is set and takes precedence.  " }
+        if server.isRunning { tip += "Changing it restarts the server." }
+        memoryItem.toolTip = tip
+
+        memoryMenu.removeAllItems()
+        for (i, choice) in choices.enumerated() {
+            let title = "\(Int((choice * 100).rounded()))%" + (i == 0 ? " (default)" : "")
+            let entry = NSMenuItem(title: title, action: #selector(selectMemory(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = choice
+            entry.state = choice == current ? .on : .off
+            memoryMenu.addItem(entry)
+        }
+    }
+
+    @objc private func selectMemory(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? Double else { return }
+        let server = state.server
+        let value: Double? = choice == ServerController.memoryReserveChoices[0] ? nil : choice
+        guard value != server.memoryReserve else { return }
+        server.memoryReserve = value
+        if server.isRunning || state.pendingServerStart { state.requestServerRestart() }
+        render()
+    }
+
     @objc private func toggleThinking() {
         let server = state.server
         server.apiThinking.toggle()

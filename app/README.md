@@ -50,8 +50,11 @@ The menu bar item reads the server's state from its socket, probed once a
 second: a **plain Q** is listening, a **pulsing amber dot** is loading the
 model, a **red dot** means the server failed or another program holds the
 port, a **faded Q** is stopped. Its menu has Open Coding Agent, Copy API
-URL, Start/Stop, Port…, Model…, Thinking for API Clients, Start at Login,
-Open Server Log, and Quit. **Thinking for API Clients** sets whether the
+URL, Start/Stop, Port…, Model…, Memory for Context, Thinking for API Clients,
+Start at Login, Open Server Log, and Quit. **Memory for Context** sets the share of the GPU memory limit
+that the server plans the context size for: 85% (the default), 90%, 92% or
+95%. A change restarts the server with `--reserve`. A larger share gives a
+longer context and leaves less memory for other programs. **Thinking for API Clients** sets whether the
 OpenAI and Anthropic endpoints reason when a request does not say — off
 restarts the server with `--no-think`, and a request can still ask either
 way; the coding agent's own sessions choose for themselves. The server is a helper
