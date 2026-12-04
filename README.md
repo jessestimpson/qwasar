@@ -362,7 +362,7 @@ The released weights, M4 MacBook Air, 32 GB, 2026-12-04, one run each.
 
 | Measurement | Default mode | Host cache mode |
 |---|---|---|
-| Context the server chooses | 73,728 tokens | 188,416 tokens |
+| Context the server chooses at the default `--reserve` | 73,728 tokens | 196,608 tokens |
 | GPU memory per token | 28,928 bytes | 8,448 bytes |
 | Host memory per token | 0 bytes | 20,480 bytes |
 | 4,527-token prompt | prefill 247.1 t/s, decode 33.2 t/s | prefill 225.8 t/s, decode 29.7 t/s |
@@ -384,8 +384,11 @@ Limitations of the mode:
 * The mode is for the Qwen4 family (Qwen4 35B-A3B and Flash-Next). The
   server leaves the mode off for another model.
 * One session is live at a time.
-* The server charges the host memory against the physical memory less 8 GB.
-  The 8 GB figure is not tuned.
+* The server plans the host memory for a share of physical memory: the
+  `--reserve` fraction less 0.08. The 0.08 figure is not tuned. The contexts
+  that the server chooses in the mode on the 32 GB M4 are
+  196,608, 253,952, 278,528, 311,296 tokens at `--reserve` 0.85, 0.90, 0.92 and 0.95. No session has been
+  filled past 157,978 tokens.
 * The Session API tests on the released weights set a 4,096-token context.
   The server leaves the mode off at that size. The OpenAI and Anthropic
   tests run in the mode.

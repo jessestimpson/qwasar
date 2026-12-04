@@ -187,13 +187,17 @@ bool qw_profile_derive(const char *model_path, uint64_t working_set, double rese
     }
 
     /* The host cache mode.  The GPU budget is charged for a token without
-     * its KV cache, and for the one buffer of host_tokens positions.  The whole of a token is charged to the machine's memory,
-     * less 8 GB kept for the system and other programs.  One live session.
+     * its KV cache, and for the one buffer of host_tokens positions.  The
+     * whole of a token is charged to the machine's memory: the share of
+     * physical memory planned for is the reserve less 0.08, so the reserve
+     * setting governs both limits.  At the default reserve of 0.85 a 32 GB
+     * machine keeps 7.9 GB for the system and other programs; at 0.95 it
+     * keeps 4.5 GB.  One live session.
      * The mode stays off where it gives no context past the GPU buffer. */
     if (host_tokens > 0 && flash && kv_token > 0 && kv_token < p->kv_per_token) {
         const uint64_t gpu_token = p->kv_per_token - kv_token;
         const uint64_t fixed = p->fixed + kv_gpu_buffer;
-        const double machine = (double)p->physical - 8e9 - (double)p->weights;
+        const double machine = (double)p->physical * (p->reserve - 0.08) - (double)p->weights;
         const int32_t by_gpu = context_fitting(for_sessions, 1, fixed, p->max_ctx, gpu_token);
         const int32_t by_ram = context_fitting(machine, 1, fixed, p->max_ctx, p->kv_per_token);
         const int32_t ctx = by_gpu < by_ram ? by_gpu : by_ram;

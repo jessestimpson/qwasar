@@ -286,7 +286,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         longContextItem.isEnabled = supported
         var tip = "Keeps the attention cache in ordinary memory, so the context can be longer than "
                 + "the GPU memory limit allows.  Decode is 10–15% slower and one session is live at "
-                + "a time.  "
+                + "a time.  Memory for Context sets how much of this Mac's memory the mode plans for.  "
         if !supported { tip += "Only Qwen4 35B-A3B and Flash-Next have this mode.  " }
         if let info = state.serverInfo {
             tip += "The context is \(info.context) tokens now"
