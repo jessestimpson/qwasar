@@ -551,11 +551,13 @@ struct RateReadout: View {
     // seconds.  A count that changes several times a second shows activity
     // and not progress.  The rates and the token count are in the tooltip.
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "clock").font(.caption2)
-            TimelineView(.periodic(from: startedAt ?? .now, by: 10)) { context in
-                Text(Elapsed.text(from: startedAt ?? context.date, to: context.date))
-                    .font(.caption).monospacedDigit()
+        TimelineView(.periodic(from: startedAt ?? .now, by: 10)) { context in
+            HStack(spacing: 4) {
+                Image(systemName: "clock").font(.caption2)
+                // No time is shown for the first 10 seconds.
+                if let elapsed = Elapsed.text(from: startedAt ?? context.date, to: context.date) {
+                    Text(elapsed).font(.caption).monospacedDigit()
+                }
             }
         }
         .foregroundStyle(.secondary)
@@ -566,9 +568,10 @@ struct RateReadout: View {
 
 /// Elapsed time in words, in steps of 10 seconds.
 enum Elapsed {
-    static func text(from start: Date, to now: Date) -> String {
+    /// Nil for the first 10 seconds: there is nothing to report yet.
+    static func text(from start: Date, to now: Date) -> String? {
         let seconds = max(0, Int(now.timeIntervalSince(start))) / 10 * 10
-        if seconds < 10 { return "under 10 s" }
+        if seconds < 10 { return nil }
         if seconds < 60 { return "\(seconds) s" }
         let s = seconds % 60
         return s == 0 ? "\(seconds / 60) min" : "\(seconds / 60) min \(s) s"
@@ -999,7 +1002,7 @@ private struct ReasoningBlock: View {
     @ViewBuilder private var title: some View {
         if isStreaming, let startedAt {
             TimelineView(.periodic(from: startedAt, by: 10)) { context in
-                Text("Thinking · " + Elapsed.text(from: startedAt, to: context.date))
+                Text(Elapsed.text(from: startedAt, to: context.date).map { "Thinking · " + $0 } ?? "Thinking")
             }
         } else {
             Text([isStreaming ? "Thinking…" : "Thought",
