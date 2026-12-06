@@ -62,6 +62,9 @@ final class AppState {
     }
     /// The selected session's transcript as it is on disk.
     private var savedTranscript: [TranscriptItem] = []
+    /// The transcripts of the earlier segments whose text is shown, by
+    /// session id.  An earlier segment without an entry is collapsed.
+    private var segmentTranscripts: [UUID: [TranscriptItem]] = [:]
     /// The session the turn in flight belongs to, from the moment send()
     /// takes it until its items are persisted.  Everything the turn writes
     /// -- items, the pending call, the meters -- is that session's.
@@ -77,7 +80,31 @@ final class AppState {
     private var turnContext: (used: Int, limit: Int) = (0, 0)
 
     // Turn state
-    var draft = ""
+    /// The unsent text of the selected session's input box.  Each session
+    /// has its own draft, so selecting another session shows that session's
+    /// draft.  The drafts are kept across launches.
+    var draft: String {
+        get { selectedSessionID.flatMap { drafts[$0] } ?? "" }
+        set { if let id = selectedSessionID { setDraft(newValue, for: id) } }
+    }
+    /// The unsent text of every session that has any, by session id.
+    private var drafts: [UUID: String] = AppState.storedDrafts()
+
+    private func setDraft(_ text: String, for id: UUID) {
+        let value: String? = text.isEmpty ? nil : text
+        guard drafts[id] != value else { return }
+        drafts[id] = value
+        UserDefaults.standard.set(
+            Dictionary(uniqueKeysWithValues: drafts.map { ($0.key.uuidString, $0.value) }),
+            forKey: "sessionDrafts")
+    }
+
+    private static func storedDrafts() -> [UUID: String] {
+        let stored = UserDefaults.standard.dictionary(forKey: "sessionDrafts") as? [String: String] ?? [:]
+        var out: [UUID: String] = [:]
+        for (k, v) in stored { if let id = UUID(uuidString: k) { out[id] = v } }
+        return out
+    }
     /// Counts messages sent, so the transcript can snap to its end on each
     /// one: sending is looking at the bottom, wherever you had scrolled to.
     private(set) var sentCount = 0
@@ -166,11 +193,34 @@ final class AppState {
     /// Something the ENGINE has to say, which can happen with no session open:
     /// a draft head accepted, removed, or refused. Cleared when it is read by a
     /// reload finishing.
-    var engineNote: String?
+    var engineNote: String? {
+        didSet {
+            // A note reports one event.  It is removed after 10 seconds, so
+            // that the toolbar shows the model and the context again.  A note
+            // about work in progress is removed by that work instead.
+            noteExpiry?.cancel()
+            noteExpiry = nil
+            guard let note = engineNote, !note.hasSuffix("…") else { return }
+            noteExpiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                if !Task.isCancelled, self?.engineNote == note { self?.engineNote = nil }
+            }
+        }
+    }
+    private var noteExpiry: Task<Void, Never>?
 
     /// The call currently being written, if any. Replaced by a real ToolCard
     /// the moment the call parses.
     var pendingCall: (name: String?, keys: [String], tokens: Int)?
+    /// When the turn in flight was sent.  The footer shows the time since
+    /// then in place of a live token count.
+    private(set) var turnStartedAt: Date?
+    /// The transcript items of the turn's tool calls that have no result
+    /// yet, in the order the model wrote the calls.  The calls run in that
+    /// order, so each result belongs to the first item.
+    private(set) var openToolItems: [UUID] = []
+    /// The transcript item of the tool call that is running, if any.
+    private(set) var runningToolItem: UUID?
     private var projectAccess: [UUID: URL] = [:]
     private var cancelFlag = CancelFlag()
     /// What each session's model has read, so an unchanged file is not read
@@ -642,6 +692,7 @@ final class AppState {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 self.pendingApprovals.append(PendingApproval(request: req, session: sid, answer: box))
+                Notifier.post("Approval needed", self.title(ofSession: sid), id: "approval")
                 NSApp.requestUserAttention(req.high ? .criticalRequest : .informationalRequest)
             }
         }
@@ -772,8 +823,81 @@ final class AppState {
         projects.first { $0.id == s.projectID }
     }
 
+    /// The sessions of a project that the sidebar lists.  A chain of
+    /// segments is listed once, as its newest segment.
     func sessions(in p: Project) -> [SessionRecord] {
-        sessions.filter { $0.projectID == p.id }.sorted { $0.createdAt > $1.createdAt }
+        sessions.filter { $0.projectID == p.id && !isSuperseded($0) }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    // MARK: Chains of segments
+    //
+    // A session that fills its context continues in a successor session
+    // (spec 2.4).  The app presents the chain as one conversation.  Each
+    // session of the chain is a segment: one context.  The newest segment
+    // takes the messages; the earlier segments are read-only.
+
+    /// The chain title of the session `id`, for a notification.
+    func title(ofSession id: UUID?) -> String {
+        sessions.first { $0.id == id }.map { chainTitle(of: $0) } ?? "Qwasar"
+    }
+
+    /// Whether a later segment continues `rec`.
+    func isSuperseded(_ rec: SessionRecord) -> Bool {
+        guard let next = rec.successorID else { return false }
+        return sessions.contains { $0.id == next }
+    }
+
+    /// The newest segment of the chain that holds `id`.
+    func chainHead(of id: UUID) -> UUID {
+        var at = id
+        for _ in 0..<sessions.count {
+            guard let rec = sessions.first(where: { $0.id == at }), let next = rec.successorID,
+                  sessions.contains(where: { $0.id == next }) else { break }
+            at = next
+        }
+        return at
+    }
+
+    /// The segments before `rec` in its chain, oldest first.
+    func earlierSegments(of rec: SessionRecord) -> [SessionRecord] {
+        var out: [SessionRecord] = []
+        var at = rec
+        while out.count < sessions.count, let prev = at.ancestorID,
+              let p = sessions.first(where: { $0.id == prev }) {
+            out.insert(p, at: 0)
+            at = p
+        }
+        return out
+    }
+
+    /// The earlier segments of the selected session's chain, oldest first.
+    var earlierSegments: [SessionRecord] {
+        selectedSession.map { earlierSegments(of: $0) } ?? []
+    }
+
+    /// The title of the chain that holds `rec`: the title of its first
+    /// segment, without the "(continued)" suffix that older versions added.
+    func chainTitle(of rec: SessionRecord) -> String {
+        Self.baseTitle((earlierSegments(of: rec).first ?? rec).title)
+    }
+
+    static func baseTitle(_ t: String) -> String {
+        if let r = t.range(of: #" \(continued( \d+)?\)$"#, options: .regularExpression) {
+            return String(t[..<r.lowerBound])
+        }
+        return t
+    }
+
+    /// The transcript of an earlier segment whose text is shown.
+    func segmentItems(_ id: UUID) -> [TranscriptItem] { segmentTranscripts[id] ?? [] }
+
+    func isSegmentShown(_ id: UUID) -> Bool { segmentTranscripts[id] != nil }
+
+    /// Shows or hides the text of an earlier segment.  The text is read
+    /// from disk when it is shown.
+    func showSegment(_ id: UUID, _ shown: Bool) {
+        segmentTranscripts[id] = shown ? (store?.loadTranscript(id) ?? []) : nil
     }
 
     // MARK: Sessions
@@ -804,18 +928,29 @@ final class AppState {
         select(r.id)
     }
 
+    /// Deletes the session `id` and the earlier segments of its chain.
     func deleteSession(_ id: UUID) {
+        let earlier = sessions.first { $0.id == id }.map { earlierSegments(of: $0) } ?? []
+        for seg in earlier { deleteSegment(seg.id) }
+        deleteSegment(id)
+    }
+
+    private func deleteSegment(_ id: UUID) {
+        segmentTranscripts[id] = nil
         if liveSessionID == id { liveSessionID = nil }
         // The server's session goes with the record; its checkpoint too.
         if let sid = sessions.first(where: { $0.id == id })?.serverSessionID, let client {
             Task { try? await client.delete(sid) }
         }
         store?.delete(id)
+        setDraft("", for: id)
         sessions.removeAll { $0.id == id }
         if selectedSessionID == id { select(sessions.first?.id) }
     }
 
     func select(_ id: UUID?) {
+        // An earlier segment is not selected by itself: its chain is.
+        let id = id.map { chainHead(of: $0) }
         selectedSessionID = id
         loadTranscript()
         // The meter is the selected session's: the turn's live figure when
@@ -917,9 +1052,9 @@ final class AppState {
         guard case .ready = phase, let rec = selectedSession else { return }
         if rec.ranInSandbox {
             // Its context is the VM's -- /work, tools that are gone -- so it
-            // is closed; the draft stays for a new session.
+            // is closed; the draft stays, and moves to a successor session.
             engineNote = "this session ran in the sandbox, which is gone; it can be read but not continued "
-                       + "-- Continue in a New Session carries its notes to one on this Mac"
+                       + "-- Continue with a Fresh Context carries its notes to a segment on this Mac"
             return
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -927,6 +1062,25 @@ final class AppState {
         draft = ""
         // A window past the mark goes on in a successor, and the message
         // with it -- rather than into a session with no room to answer.
+        if shouldCompact(rec) {
+            compact(rec.id, then: text)
+            return
+        }
+        send(text)
+    }
+
+    /// Whether the selected session's last turn stopped at the step's token
+    /// budget, and a message can be sent now.
+    var canContinueAfterBudget: Bool {
+        guard case .ready = phase, let rec = selectedSession, !rec.ranInSandbox,
+              case .footer(let stats)? = transcript.last?.kind else { return false }
+        return stats.hitBudget
+    }
+
+    /// Sends the message that resumes a turn that stopped at the budget.
+    func continueAfterBudget() {
+        guard canContinueAfterBudget, let rec = selectedSession else { return }
+        let text = "Continue from where you stopped."
         if shouldCompact(rec) {
             compact(rec.id, then: text)
             return
@@ -946,16 +1100,25 @@ final class AppState {
         }
 
         sentCount += 1
+        turnStartedAt = Date()
         // The turn is this record's from here until its items are persisted,
         // whatever is selected in the meantime.
         turnSessionID = rec.id
         pendingItems = []
+        openToolItems = []
+        runningToolItem = nil
         turnContext = (rec.tokenCount, Int(rec.contextSize))
+        // The title is set when the first message is sent, not when the
+        // first turn ends, so the sidebar names the session during the turn.
+        if rec.title == "New session", let i = sessions.firstIndex(where: { $0.id == rec.id }) {
+            sessions[i].title = Self.title(from: text)
+            store?.save(sessions[i])
+        }
 
         Task {
             // However it ends -- persisted, refused, failed to open -- the
             // turn stops being anyone's.
-            defer { turnSessionID = nil }
+            defer { turnSessionID = nil; openToolItems = []; runningToolItem = nil; turnStartedAt = nil }
             guard let client, let sidx = sessions.firstIndex(where: { $0.id == rec.id }) else {
                 phase = .failed("the server is not running"); return
             }
@@ -1089,13 +1252,13 @@ final class AppState {
             // Flash-Next at xhigh reasons at length before it acts; its card
             // asks for generous output room, so a step gets 64K there.  The
             // 9B's reasoning alone often passes 4K, and at ~15x the 27B's rate
-            // 16K costs it what 4K costs the 27B.  Qwen4 35B-A3B gets the 9B's
-            // budget: it also reasons before it answers and decodes several
-            // times faster than the 27B.
+            // 16K costs it what 4K costs the 27B.  Qwen4 35B-A3B has the
+            // Flash-Next architecture and gets the Flash-Next budgets: with
+            // 16K, its steps stopped at the budget.
             let budget: Int
             switch activeFamily {
-            case .flashNext: budget = rec.effort == .xhigh ? 65_536 : 32_768
-            case .nineB, .qwen4A3B: budget = 16_384
+            case .flashNext, .qwen4A3B: budget = rec.effort == .xhigh ? 65_536 : 32_768
+            case .nineB: budget = 16_384
             default: budget = 4096
             }
             var stats = TurnStats()
@@ -1181,6 +1344,19 @@ final class AppState {
                             stats.contextLimit = limit
                             if pf > 0.2, prompt >= 256 { prefillRate = Double(prompt) / pf }
                             apply(.context(used: used, limit: limit))
+                        case .steered(let capped, let looped, let locked):
+                            // Reported so that a quiet transcript means that
+                            // the server did not intervene.
+                            if looped {
+                                apply(.note("the reasoning was repeating itself; the server closed it, "
+                                          + "and the model answered from what it had"))
+                            } else if capped {
+                                apply(.note("the reasoning reached its token budget; the server closed it, "
+                                          + "and the model answered from what it had"))
+                            } else if locked > 0 {
+                                apply(.note("the model was repeating itself; the server steered it off "
+                                          + "the repetition (\(locked) tokens)"))
+                            }
                         case .error(let m):
                             apply(.failed(m)); ended = true
                         case .other: break
@@ -1212,10 +1388,11 @@ final class AppState {
                         // are not run: the session is left awaiting them,
                         // which a next message closes (API.md 4.5).
                         apply(.note(compactAfterTurn
-                            ? "the model asked for \(calls.count) more tool call(s); not run -- the work goes on in a new session"
+                            ? "the model asked for \(calls.count) more tool call(s); not run -- the work continues in a fresh context"
                             : "the model asked for \(calls.count) more tool call(s) after the cap; "
                               + "not run -- send a message to carry on"))
                         calls = []
+                        openToolItems = []
                         ended = true
                     case "tool_calls":
                         var results: [ToolResultPayload] = []
@@ -1233,9 +1410,11 @@ final class AppState {
                             // take seconds, and the window must not.
                             // The model's questions are the user's to answer:
                             // a card in the transcript, and the turn waits.
+                            runningToolItem = openToolItems.first
                             let r = c.name == UserQuestions.toolName
                                 ? await askUser(c)
                                 : await Task.detached { @Sendable in executor.run(c) }.value
+                            runningToolItem = nil
                             apply(.toolResult(name: c.name, result: r))
                             results.append(ToolResultPayload(id: id, content: r))
                             stats.toolCalls += 1
@@ -1272,7 +1451,7 @@ final class AppState {
                                 + "fresh one: working notes are taken from this conversation, and the work goes "
                                 + "on there with them. Make no more tool calls now. In a few lines, say where "
                                 + "the task stands and what the immediate next step is.\n</system-reminder>"
-                            apply(.note("the context is \(Int(fill * 100))% full; wrapping up to continue in a new session"))
+                            apply(.note("the context is \(Int(fill * 100))% full; wrapping up to continue in a fresh context"))
                             wrappingUp = true
                             compactAfterTurn = true
                         } else if !results.isEmpty, stats.contextLimit > 0, autoCompact > 0, !cancelFlag.isSet {
@@ -1332,7 +1511,7 @@ final class AppState {
                 sessions[i].state = .live
                 if let id = serverInfo?.model.id { sessions[i].modelID = id }
                 if sessions[i].title == "New session" {
-                    sessions[i].title = String(text.prefix(48))
+                    sessions[i].title = Self.title(from: text)
                 }
                 store?.save(sessions[i])
             }
@@ -1340,6 +1519,13 @@ final class AppState {
             tokensPerSecond = 0
             instantaneousTokensPerSecond = 0
             if case .generating = phase { phase = .ready }
+            // The user can leave during a turn: the app says when it ends.
+            // Not after a stop by the user, and not when the task carries
+            // on in a fresh context.
+            if !stats.interrupted, !(compactAfterTurn && !cancelFlag.isSet) {
+                Notifier.post(stats.hitBudget ? "Stopped at the token budget" : "Turn finished",
+                              title(ofSession: rec.id), id: "turn")
+            }
             refreshWarm()
             // A restart a config session asked for waits for that session's
             // own reply: the server it would restart is the one answering.
@@ -1465,6 +1651,7 @@ final class AppState {
             return "error: \(f.message)"
         case .success(let qs):
             NSApp.requestUserAttention(.informationalRequest)
+            Notifier.post("The model has a question", title(ofSession: turnSessionID), id: "question")
             return await withCheckedContinuation { k in
                 pendingQuestion = PendingQuestion(questions: qs, resume: k)
             }
@@ -1552,11 +1739,21 @@ final class AppState {
         contextLimit > 0 ? Double(contextUsed) / Double(contextLimit) : 0
     }
 
-    /// Whether to offer Continue in a New Session: a window 85% used, or full.
+    /// The fill at which the selected session continues in a new session
+    /// without the user acting.  0: auto_compact is off, or the session is
+    /// the config session, which never does.
+    var continueMark: Double {
+        guard let rec = selectedSession, let p = project(of: rec), !p.isConfig else { return 0 }
+        return autoCompactAt
+    }
+
+    /// Whether to offer Continue in a New Session: a window used to the
+    /// mark (85% when there is no mark), or full.
     var offerSuccessor: Bool {
         guard let rec = selectedSession, rec.successorID == nil,
               let p = project(of: rec), !p.isConfig else { return false }
-        return contextFill >= 0.85 || rec.state == .archived || rec.ranInSandbox
+        return contextFill >= (continueMark > 0 ? continueMark : 0.85)
+            || rec.state == .archived || rec.ranInSandbox
             || transcript.contains { if case .contextFull = $0.kind { return true }; return false }
     }
 
@@ -1591,7 +1788,7 @@ final class AppState {
         Task {
             // Nothing opened, or nothing can send: the message is the user's again.
             guard await successor(of: id) != nil, case .ready = phase else {
-                draft = text
+                setDraft(text, for: selectedSessionID ?? id)
                 return
             }
             send(text)
@@ -1608,8 +1805,9 @@ final class AppState {
         while notesInProgress == id { try? await Task.sleep(for: .milliseconds(100)) }
         guard let i = sessions.firstIndex(where: { $0.id == id }) else { return nil }
         if (sessions[i].notesTokens ?? 0) < sessions[i].tokenCount {
-            engineNote = "writing notes for the new session…"
+            engineNote = "writing notes for the fresh context…"
             await takeNotes(id)
+            engineNote = nil
         }
         guard let k = sessions.firstIndex(where: { $0.id == id }), sessions[k].successorID == nil
         else { return nil }
@@ -1622,7 +1820,7 @@ final class AppState {
                   + (fullTranscript(of: id).last { if case .assistant = $0.kind { return true }; return false }
                         .map { if case .assistant(let t) = $0.kind { return t }; return "" } ?? "(none)")
         }
-        var next = SessionRecord(projectID: p.id, title: Self.successorTitle(old.title),
+        var next = SessionRecord(projectID: p.id, title: chainTitle(of: old),
                                  contextSize: Int32(serverInfo?.context ?? Int(old.contextSize)),
                                  storedEffort: old.storedEffort ?? defaultEffort(for: p))
         next.ancestorID = old.id
@@ -1635,21 +1833,26 @@ final class AppState {
         store?.save(sessions[k + 1])
         store?.save(next)
         if isInMemory(old.id) { unload(old.id) }
-        let opening = TranscriptItem(.note("continues “\(old.title)”: its notes go with your first "
-                                           + "message (Notes, above, shows them)"))
-        store?.appendTranscript(next.id, [opening])
+        // The text of the old segment stays on screen above the divider,
+        // so the view does not change under the user.
+        segmentTranscripts[old.id] = fullTranscript(of: old.id)
+        // The old session takes no more messages, so its draft moves.
+        if let unsent = drafts[old.id] {
+            setDraft(unsent, for: next.id)
+            setDraft("", for: old.id)
+        }
         select(next.id)
         engineNote = nil
         return next.id
     }
 
-    static func successorTitle(_ t: String) -> String {
-        if let r = t.range(of: #" \(continued( \d+)?\)$"#, options: .regularExpression) {
-            let base = String(t[..<r.lowerBound])
-            let n = Int(t[r].filter(\.isNumber)) ?? 1
-            return "\(base) (continued \(n + 1))"
-        }
-        return t + " (continued)"
+    /// A session title from the session's first message: the first line
+    /// that has text, cut to 48 characters.
+    static func title(from text: String) -> String {
+        let line = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? "New session"
+        return String(line.prefix(48))
     }
 
     /// Whether the server holds `id` in memory -- by its own report, or
@@ -1691,6 +1894,14 @@ final class AppState {
 
     /// Appends to the turn in flight.  Never to what is on screen: the view
     /// derives that (`transcript`), and shows it only in the turn's session.
+    /// Where the tool call in `item` stands when it has no result: running,
+    /// queued behind the running call, or not run.
+    func callState(of item: TranscriptItem) -> ToolCard.CallState {
+        guard isTurnSelected else { return .notRun }
+        if item.id == runningToolItem { return .running }
+        return openToolItems.contains(item.id) ? .queued : .notRun
+    }
+
     private func appendItem(_ i: TranscriptItem) {
         pendingItems.append(i)
     }
@@ -1816,13 +2027,17 @@ final class AppState {
             pendingCall = (name, keys, n)
         case .toolCall(let c):
             pendingCall = nil
-            appendItem(TranscriptItem(.tool(name: c.name, arguments: c.arguments, result: nil)))
+            let item = TranscriptItem(.tool(name: c.name, arguments: c.arguments, result: nil))
+            openToolItems.append(item.id)
+            appendItem(item)
         case .toolResult(let name, let r):
-            // Fill the open card rather than adding a second item.
-            if let i = pendingItems.lastIndex(where: {
-                if case .tool(let n, _, let res) = $0.kind { return n == name && res == nil }
-                return false
-            }), case .tool(let n, let a, _) = pendingItems[i].kind {
+            // Fill the call's own card rather than adding a second item.  The
+            // results arrive in the order of the calls, so the card is the
+            // oldest open one.  Matching the newest card of the same name put
+            // the first Bash result on the second Bash card.
+            let open = openToolItems.isEmpty ? nil : openToolItems.removeFirst()
+            if let i = pendingItems.firstIndex(where: { $0.id == open }),
+               case .tool(let n, let a, nil) = pendingItems[i].kind, n == name {
                 pendingItems[i].kind = .tool(name: n, arguments: a, result: r)
             } else {
                 appendItem(TranscriptItem(.tool(name: name, arguments: [:], result: r)))

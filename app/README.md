@@ -121,10 +121,29 @@ most clients do, silently (see the warning in the
   the work goes on in a new session by itself: the notes are brought up to
   date, a successor opens in the same project, with the same placement and
   effort, its first message carrying them, and the old session is unloaded
-  and kept, marked as continued. A message sent to a session past the mark
+  and kept. A message sent to a session past the mark
   goes to its successor; a long turn that crosses it at a tool call is
-  asked to sum up, and the successor is told to carry on. **Continue in a
-  New Session** does the same by hand. `running_notes` in the config
+  asked to sum up, and the successor is told to carry on. **Continue with
+  a Fresh Context** does the same by hand.
+
+  The app presents a session and its successors as one conversation. Each
+  session of the chain is a *segment*.
+
+  - The sidebar lists the chain once, with the title of the first segment
+    and the number of the newest segment.
+  - The transcript shows a divider where each segment ended. The divider
+    states that the model continued with its notes and does not have the
+    text above the divider.
+  - The divider opens the notes that were carried across, and shows or
+    hides the text of the earlier segment. The text of an earlier segment
+    is read-only.
+  - The input box sends to the newest segment.
+  - The context meter describes the newest segment. A tick on the bar
+    shows the mark. From 15 points below the mark, the meter states the
+    fill at which the conversation continues in a fresh context.
+  - **Delete Session** deletes every segment of the chain.
+
+  `running_notes` in the config
   session turns the asides off; `auto_compact` moves the mark, or turns it
   off and leaves only the offer.
 
@@ -158,7 +177,7 @@ toolchains.
 
 (Sessions could once run their tools in a Linux VM instead. That is gone;
 a session created that way is marked with a box in the sidebar, can be
-read, and continues only through **Continue in a New Session**, on this
+read, and continues only through **Continue with a Fresh Context**, on this
 Mac.)
 
 ### 3. Aligned with how the model was trained### 4. Aligned with how the model was trained, and turns that end cleanly
@@ -186,6 +205,9 @@ results. The app follows both, rather than a format of its own:
   The 27B stays at medium, with 4K tokens a step; the 9B at medium too (its
   own template's default) with 16K, since its reasoning alone often passes
   4K and it runs ~15x faster.
+  Qwen4 35B-A3B gets the Flash-Next budgets: 32K tokens a step, and 64K
+  at xhigh effort. A step that reaches its budget ends the turn, and the
+  transcript shows a **Continue** button that resumes it.
 
 
 * Sampling is the model's own generation config (temperature 1.0, top-k 20,

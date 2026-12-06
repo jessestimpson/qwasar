@@ -83,7 +83,9 @@ struct Sidebar: View {
                 Section {
                     ForEach(state.sessions(in: project)) { s in
                         SessionRow(session: s, isLive: state.liveSessionID == s.id,
-                                   info: state.serverSessions[s.id])
+                                   info: state.serverSessions[s.id],
+                                   title: state.chainTitle(of: s),
+                                   segment: state.earlierSegments(of: s).count + 1)
                             .tag(s.id)
                             .contextMenu {
                                 if state.isInMemory(s.id), s.serverSessionID != nil {
@@ -108,6 +110,7 @@ struct Sidebar: View {
                                 Button("Delete Session", role: .destructive) {
                                     state.deleteSession(s.id)
                                 }
+                                .help("Deletes the session and its earlier segments.")
                             }
                     }
                     Button {
@@ -184,6 +187,10 @@ struct SessionRow: View {
     /// what is verified), and the estimate is the server's, from its measured
     /// read and prefill rates -- right for either model.
     var info: SessionInfo? = nil
+    /// The title of the session's chain.
+    var title: String? = nil
+    /// The position of the session in its chain, from 1.
+    var segment: Int = 1
 
     /// Three states, each with the number that is its meaning: live holds
     /// memory; parked-warm resumes as a read; parked-cold pays a re-prefill.
@@ -201,10 +208,9 @@ struct SessionRow: View {
     private var closedForGood: Bool { session.serverSessionID == nil && session.tokenCount > 0 }
 
     private var detail: String? {
-        guard session.tokenCount > 0 else { return nil }
+        guard session.tokenCount > 0 else { return segment > 1 ? "segment \(segment)" : nil }
         var parts = ["\(session.tokenCount) / \(session.contextSize) tokens"]
-        if session.successorID != nil { parts.insert("continued in a new session", at: 0) }
-        else if session.ancestorID != nil, session.tokenCount == 0 { parts.insert("continues an earlier session", at: 0) }
+        if segment > 1 { parts.insert("segment \(segment)", at: 0) }
         if closedForGood {
             parts.append("read-only")
         } else if !isLive, let s = info?.warmth.estimate_seconds {
@@ -223,8 +229,7 @@ struct SessionRow: View {
                 .foregroundStyle(symbol.tint)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text(session.title).lineLimit(1)
-                        .foregroundStyle(session.successorID != nil ? .secondary : .primary)
+                    Text(title ?? session.title).lineLimit(1)
                     if session.ranInSandbox {
                         Image(systemName: "shippingbox")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -354,6 +359,7 @@ struct StatusToolbar: ToolbarContent {
                         Button("Choose Model…") { state.chooseModel() }
                     } else {
                         Label(why, systemImage: "exclamationmark.triangle")
+                            .labelStyle(.titleAndIcon).help(why)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Button("Start Server") { state.startServer() }
                     }
@@ -365,10 +371,14 @@ struct StatusToolbar: ToolbarContent {
                     Text("resuming session").font(.caption).foregroundStyle(.secondary)
                 case .failed(let m):
                     Label(m, systemImage: "exclamationmark.triangle")
+                        .labelStyle(.titleAndIcon).help(m)
                         .font(.caption).foregroundStyle(.red).lineLimit(1)
                 case .ready, .generating:
                     if let n = state.engineNote {
+                        // A toolbar draws a Label as its icon alone unless
+                        // the label style says otherwise.
                         Label(n, systemImage: "info.circle")
+                            .labelStyle(.titleAndIcon).help(n)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else if let i = state.serverInfo {
                         Text("\(i.model.name) · \(i.context) ctx · \(i.live_sessions) live")

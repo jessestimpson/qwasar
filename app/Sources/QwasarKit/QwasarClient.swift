@@ -138,6 +138,11 @@ public enum APIEvent: Sendable, Equatable {
     case done(stop: String, prompt: Int, generated: Int, reasoning: Int,
               prefillSeconds: Double, decodeSeconds: Double, firstTokenSeconds: Double,
               specRounds: Int, specCommitted: Int, contextUsed: Int, contextLimit: Int, warmth: String)
+    /// The server intervened in the reply (API.md 5): it closed the
+    /// reasoning at its budget, closed reasoning that returned to a
+    /// repetition cycle, or drew `lockedTokens` tokens under the escalated
+    /// repetition penalty.
+    case steered(thinkingCapped: Bool, thinkingLooped: Bool, lockedTokens: Int)
     case error(String)
     /// An event this client does not know; ignored by callers (API.md §3).
     case other(String)
@@ -189,6 +194,10 @@ public enum APIEvent: Sendable, Equatable {
                          specRounds: n(spec, "rounds"), specCommitted: n(spec, "committed"),
                          contextUsed: n(ctx, "used"), contextLimit: n(ctx, "limit"),
                          warmth: warmth["state"] as? String ?? "live")
+        case "steered":
+            return .steered(thinkingCapped: o["thinking_capped"] as? Bool ?? false,
+                            thinkingLooped: o["thinking_looped"] as? Bool ?? false,
+                            lockedTokens: int("locked_tokens"))
         case "error": return .error(str("message"))
         default: return .other(name)
         }

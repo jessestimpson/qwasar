@@ -369,6 +369,7 @@ so `Last-Event-ID` (§4.6) is unambiguous.
 | `decode` | `{"generated": 128, "tokens_per_second": 61.2, "instantaneous": 66.0}` | every few tokens: the turn's average and the last second's rate |
 | `call_progress` | `{"name": "write", "keys": ["path"], "tokens": 214}` | while a tool call is being written: markup is never streamed as text, and this is the sign the step is alive |
 | `tool_call` | `{"id": "c_1", "name": "write", "arguments": {"path": "a.c", "content": "…"}}` | one per call, once the block is complete and parsed |
+| `steered` | `{"thinking_capped": false, "thinking_looped": true, "locked_tokens": 212}` | once, before `done`, only when the server intervened in the reply: the reasoning reached `thinking_budget` and was closed, the reasoning returned to a repetition cycle and was closed, or `locked_tokens` tokens were drawn under the escalated repetition penalty |
 | `done` | see below | last, always |
 | `error` | `{"message": "…"}` | instead of `done` when the engine failed |
 

@@ -53,6 +53,10 @@ enum ClientSuite {
         } else {
             f += TestMain.check(false, "done decodes")
         }
+        f += TestMain.check(APIEvent.decode(name: "steered",
+                                            data: #"{"thinking_capped": false, "thinking_looped": true, "locked_tokens": 212}"#)
+                            == .steered(thinkingCapped: false, thinkingLooped: true, lockedTokens: 212),
+                            "steered decodes")
         // M4's fields decode, and their absence (an older server) does too.
         let withDisk = #"{"id": "s_1", "tokens": 18335, "context": 262144, "prefix_tokens": 2214, "steps": 3, "state": "idle", "warmth": {"state": "warm", "covered": 18335, "estimate_seconds": 2.1}, "model": "qwen3.8-flash-next", "checkpoint_bytes": 719000000}"#
         let without = #"{"id": "s_2", "tokens": 10, "context": 4096, "prefix_tokens": 5, "steps": 0, "state": "idle", "warmth": {"state": "cold", "covered": 0}, "model": "qwen3.8-27b"}"#

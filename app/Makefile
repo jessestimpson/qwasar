@@ -39,7 +39,7 @@ KITLIB    := $(BUILD)/libQwasarKit.a
 
 FRAMEWORKS := -framework Foundation -framework SwiftUI \
               -framework AppKit -framework Security -framework JavaScriptCore \
-              -framework ServiceManagement
+              -framework ServiceManagement -framework UserNotifications
 LDLIBS    := $(FRAMEWORKS)
 
 # The entitlements the shipping app carries, and the helper's.  Neither is

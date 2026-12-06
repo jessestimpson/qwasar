@@ -26,6 +26,19 @@ struct SessionView: View {
                 // the main thread for 108 s with nothing arriving.  Real
                 // heights only change when content does.
                 VStack(alignment: .leading, spacing: 16) {
+                    // The earlier segments of the chain, read-only, each
+                    // followed by the divider where its context ended.
+                    ForEach(state.earlierSegments) { seg in
+                        if state.isSegmentShown(seg.id) {
+                            ForEach(state.segmentItems(seg.id)) { item in
+                                TranscriptRow(item: item).id(item.id)
+                            }
+                        }
+                        SegmentDivider(segment: seg, shown: state.isSegmentShown(seg.id)) {
+                            state.showSegment(seg.id, $0)
+                        }
+                        .id(seg.id)
+                    }
                     ForEach(state.transcript) { item in
                         if state.isTurnSelected, let qs = state.pendingQuestions,
                            case .tool(let name, _, nil) = item.kind, name == UserQuestions.toolName {
@@ -39,9 +52,18 @@ struct SessionView: View {
                             TranscriptRow(item: item,
                                           isStreaming: state.phase == .generating
                                                        && state.isTurnSelected
-                                                       && item.id == state.transcript.last?.id)
+                                                       && item.id == state.transcript.last?.id,
+                                          callState: state.callState(of: item))
                                 .id(item.id)
                         }
+                    }
+                    if state.canContinueAfterBudget {
+                        // The last step stopped at its token budget, which
+                        // ends the turn.  One click resumes it.
+                        Button("Continue") { state.continueAfterBudget() }
+                            .controlSize(.small)
+                            .help("The model stopped at the token budget of one step. "
+                                  + "Continue sends a message that asks the model to go on.")
                     }
                     if state.isTurnSelected, let p = state.pendingCall {
                         PendingCallRow(name: p.name, keys: p.keys, tokens: p.tokens)
@@ -101,7 +123,7 @@ struct SessionHeader: View {
         HStack(spacing: 8) {
             if let s = state.selectedSession {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(s.title).font(.headline).lineLimit(1)
+                    Text(state.chainTitle(of: s)).font(.headline).lineLimit(1)
                     if let root = state.root(of: s) {
                         Text(root.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -420,23 +442,45 @@ struct SuccessorBanner: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.triangle.branch")
-            Text(state.contextFill >= 1 || state.selectedSession.map { s in
-                    state.transcript.contains { if case .contextFull = $0.kind { return true }; return false }
-                 } == true
-                 ? "The context is full."
-                 : "The context is \(Int(state.contextFill * 100))% used.")
+            Text(message)
                 .font(.caption)
             Spacer()
-            Button("Continue in a New Session") {
+            Button("Continue with a Fresh Context") {
                 if let id = state.selectedSessionID { state.continueInNewSession(id) }
             }
             .disabled(state.phase == .generating || state.notesInProgress != nil)
-            .help("Brings this session's notes up to date, opens a new session seeded "
-                  + "with them, and unloads this one. It stays readable in the sidebar.")
+            .help("Brings this session's notes up to date and continues the conversation "
+                  + "in a fresh context that starts from the notes. The text so far stays "
+                  + "above a divider, read-only.")
         }
         .padding(.horizontal, 20).padding(.vertical, 6)
         .foregroundStyle(.orange)
         .background(Color.orange.opacity(0.07))
+    }
+
+    /// What happens next, so that the user knows whether to act.
+    private var message: String {
+        let full = state.contextFill >= 1
+            || state.transcript.contains { if case .contextFull = $0.kind { return true }; return false }
+        let percent = Int(state.contextFill * 100)
+        let mark = state.continueMark
+        if mark > 0 {
+            if full {
+                return "The context is full. Your next message continues this work below, "
+                     + "in a fresh context that starts from the notes."
+            }
+            if state.contextFill >= mark {
+                return "The context is \(percent)% used. Your next message continues this work below, "
+                     + "in a fresh context that starts from the notes. No action is needed."
+            }
+            return "The context is \(percent)% used."
+        }
+        if full {
+            return "The context is full, and it cannot take another message. "
+                 + "Continue with a Fresh Context carries the notes."
+        }
+        return "The context is \(percent)% used. The context stops at 100%. "
+             + "Continue with a Fresh Context carries the notes."
     }
 }
 
@@ -454,7 +498,7 @@ struct NotesButton: View {
             Label("Notes", systemImage: "note.text")
         }
         .help(inherited ? "The notes this session was started from."
-                        : "This session's running notes -- what a new session would start from.")
+                        : "This session's running notes -- what a fresh context would start from.")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -500,20 +544,34 @@ struct RateReadout: View {
     /// What speed to expect from the model that is running -- ~6 tok/s and
     /// ~68 tok/s are both healthy, for different models.
     let speedNote: String
+    /// When the turn was sent.
+    var startedAt: Date? = nil
 
+    // The readout shows the time since the turn was sent, in steps of 10
+    // seconds.  A count that changes several times a second shows activity
+    // and not progress.  The rates and the token count are in the tooltip.
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: "gauge.with.needle").font(.caption2)
-            Text(String(format: "%.1f tok/s", instantaneous))
-                .font(.caption).monospacedDigit()
-            Text(String(format: "· %.1f avg", rate))
-                .font(.caption).monospacedDigit().foregroundStyle(.tertiary)
-            Text("· \(generated)")
-                .font(.caption).monospacedDigit().foregroundStyle(.tertiary)
+            Image(systemName: "clock").font(.caption2)
+            TimelineView(.periodic(from: startedAt ?? .now, by: 10)) { context in
+                Text(Elapsed.text(from: startedAt ?? context.date, to: context.date))
+                    .font(.caption).monospacedDigit()
+            }
         }
         .foregroundStyle(.secondary)
-        .help("Current decode rate, then the turn's average, then \(generated) "
-              + "tokens generated this turn. " + speedNote)
+        .help(String(format: "%.1f tokens/s now, %.1f tokens/s over the turn, ", instantaneous, rate)
+              + "\(generated) tokens generated this turn. " + speedNote)
+    }
+}
+
+/// Elapsed time in words, in steps of 10 seconds.
+enum Elapsed {
+    static func text(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start))) / 10 * 10
+        if seconds < 10 { return "under 10 s" }
+        if seconds < 60 { return "\(seconds) s" }
+        let s = seconds % 60
+        return s == 0 ? "\(seconds / 60) min" : "\(seconds / 60) min \(s) s"
     }
 }
 
@@ -591,21 +649,81 @@ struct EffortControl: View {
     }
 }
 
+/// The boundary between two segments of a chain: where one context ended
+/// and the next context began.  The text above the divider is on screen
+/// only; the model has the notes.
+struct SegmentDivider: View {
+    let segment: SessionRecord
+    let shown: Bool
+    let show: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                Text("Context continued here")
+                    .font(.caption.weight(.semibold))
+                Text("\(segment.tokenCount) tokens above")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                Spacer()
+                if let notes = segment.notes, !notes.isEmpty {
+                    NotesButton(notes: notes, at: segment.notesAt, tokens: segment.notesTokens,
+                                inherited: true)
+                        .controlSize(.small)
+                }
+                Button(shown ? "Hide Earlier Text" : "Show Earlier Text") { show(!shown) }
+                    .controlSize(.small)
+            }
+            Text("The model continued with its notes. It does not have the text above this line.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(.secondary)
+        .background(Color.secondary.opacity(0.07), in: .rect(cornerRadius: 6))
+    }
+}
+
 struct ContextMeter: View {
     let used: Int
     let limit: Int
+    /// The fill at which the session continues in a new session without
+    /// the user acting (auto_compact).  0: the session never does.
+    var mark: Double = 0
 
     private var fraction: Double { limit > 0 ? Double(used) / Double(limit) : 0 }
 
-    // Amber past 85%: a full window is the END of a session (PLAN.md 2.4), not
-    // a degradation, so the warning has to arrive while there is still room to
-    // act on it.
+    /// The fill from which the meter is amber and the caption is shown: the
+    /// mark, or 85% when there is no mark.
+    private var warnAt: Double { mark > 0 ? mark : 0.85 }
+
+    // Amber past the mark: a full window is the END of a session (PLAN.md
+    // 2.4), not a degradation, so the warning has to arrive while there is
+    // still room to act on it.
     private var tint: Color {
-        switch fraction {
-        case ..<0.85: return .accentColor
-        case ..<0.95: return .orange
-        default: return .red
+        if fraction < warnAt { return .accentColor }
+        return fraction < max(0.95, warnAt) ? .orange : .red
+    }
+
+    /// What the fill leads to, shown from 15 points below `warnAt`.
+    private var caption: String? {
+        guard fraction >= warnAt - 0.15 else { return nil }
+        let percent = Int((mark * 100).rounded())
+        if mark > 0 {
+            return fraction >= mark ? "continues below in a fresh context"
+                                    : "continues in a fresh context at \(percent)%"
         }
+        return "full at 100%: use Continue with a Fresh Context"
+    }
+
+    private var explanation: String {
+        let percent = Int((mark * 100).rounded())
+        return mark > 0
+            ? "\(used) of \(limit) tokens used. At \(percent)% (the mark on the bar) the conversation "
+              + "continues in a fresh context that starts from the notes. No action is needed. "
+              + "The config session's auto_compact setting moves the mark."
+            : "\(used) of \(limit) tokens used. A full context takes no more messages. "
+              + "Continue with a Fresh Context carries the notes to a fresh context."
     }
 
     var body: some View {
@@ -615,14 +733,26 @@ struct ContextMeter: View {
             ProgressView(value: min(fraction, 1))
                 .frame(width: 90)
                 .tint(tint)
+                .overlay(alignment: .leading) {
+                    // The mark: where the session continues in a new one.
+                    if mark > 0, mark < 1 {
+                        Rectangle().fill(Color.secondary)
+                            .frame(width: 1.5, height: 9)
+                            .offset(x: 90 * mark - 0.75)
+                    }
+                }
             Text("\(Int((fraction * 100).rounded()))%")
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 .frame(minWidth: 30, alignment: .trailing)
             Text("\(used) / \(limit)")
                 .font(.caption).monospacedDigit().foregroundStyle(.tertiary)
+            if let caption {
+                Text(caption)
+                    .font(.caption).foregroundStyle(fraction >= warnAt ? .orange : .secondary)
+                    .lineLimit(1)
+            }
         }
-        .help("\(used) of \(limit) tokens used. A full context ends the session; "
-              + "a successor session carries a summary forward.")
+        .help(explanation)
     }
 }
 
@@ -709,14 +839,16 @@ struct StatusFooter: View {
                         RateReadout(rate: state.tokensPerSecond,
                                     instantaneous: state.instantaneousTokensPerSecond,
                                     generated: state.generatedThisTurn,
-                                    speedNote: state.speedNote)
+                                    speedNote: state.speedNote,
+                                    startedAt: state.turnStartedAt)
                     }
                     EffortControl(state: state)
                     // Right-aligned and persistent, because it is state rather
                     // than an event: the transient messages come and go on the
                     // left, and this stays put so the eye knows where to find it.
                     if hasContext {
-                        ContextMeter(used: state.contextUsed, limit: state.contextLimit)
+                        ContextMeter(used: state.contextUsed, limit: state.contextLimit,
+                                     mark: state.continueMark)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -787,6 +919,59 @@ private struct Unfolded<Content: View>: View {
     }
 }
 
+/// Long plain text, drawn as one `Text` per 30 lines.
+///
+/// One `Text` that holds a whole reasoning block or a whole command output
+/// is laid out and drawn as a unit: scrolling past it draws all of it, and
+/// each streamed token lays out all of it again.  With one `Text` per 30
+/// lines, a streamed token changes only the last piece, and the pieces that
+/// did not change are not laid out again.
+///
+/// The stack is not lazy.  A lazy stack estimates the heights of the pieces
+/// it has not built, and the transcript must not change height while it
+/// scrolls (see the transcript's own stack).
+///
+/// A selection cannot span two pieces.
+private struct ChunkedText: View {
+    let text: String
+    let font: Font
+
+    static let linesPerChunk = 30
+
+    /// The text in pieces of `linesPerChunk` lines.  Appending to the text
+    /// changes only the last piece.
+    static func chunks(of text: String) -> [String] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        return stride(from: 0, to: lines.count, by: linesPerChunk).map {
+            lines[$0..<min($0 + linesPerChunk, lines.count)].joined(separator: "\n")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(Self.chunks(of: text).enumerated()), id: \.offset) { _, piece in
+                Chunk(text: piece, font: font).equatable()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// One piece.  Equatable, so a piece whose text did not change is not
+    /// evaluated again.
+    private struct Chunk: View, Equatable {
+        let text: String
+        let font: Font
+
+        var body: some View {
+            Text(text)
+                .font(font)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 /// Reasoning, collapsed by default.
 ///
 /// Hand-rolled rather than a `DisclosureGroup`, which on macOS reserves
@@ -804,8 +989,23 @@ private struct ReasoningBlock: View {
     let text: String
     let tokens: Int?
     var isStreaming = false
+    /// When the block began, for the elapsed time while it streams.
+    var startedAt: Date? = nil
     @State private var expanded = false
     @State private var hovering = false
+
+    /// While the block streams: the time since it began, in steps of 10
+    /// seconds, and no token count.  Afterwards: the token count.
+    @ViewBuilder private var title: some View {
+        if isStreaming, let startedAt {
+            TimelineView(.periodic(from: startedAt, by: 10)) { context in
+                Text("Thinking · " + Elapsed.text(from: startedAt, to: context.date))
+            }
+        } else {
+            Text([isStreaming ? "Thinking…" : "Thought",
+                  tokens.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: expanded ? 6 : 0) {
@@ -818,8 +1018,7 @@ private struct ReasoningBlock: View {
                     // time and in context. Characters are an artefact of the
                     // encoding. Older transcripts have no count and say so by
                     // omission.
-                    Text([isStreaming ? "Thinking…" : "Thought",
-                          tokens.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
+                    title
                         .italic()
                         .monospacedDigit()
                     Image(systemName: "chevron.right")
@@ -837,11 +1036,7 @@ private struct ReasoningBlock: View {
 
             if expanded {
                 Unfolded {
-                    Text(text)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ChunkedText(text: text, font: .system(.callout, design: .monospaced))
                 }
             }
         }
@@ -853,6 +1048,8 @@ struct TranscriptRow: View {
     /// True only for the item currently being generated. Code blocks use it to
     /// decide whether an unhinted fence can be language-detected yet.
     var isStreaming: Bool = false
+    /// Where a tool call without a result stands.
+    var callState: ToolCard.CallState = .notRun
 
     var body: some View {
         switch item.kind {
@@ -875,18 +1072,18 @@ struct TranscriptRow: View {
         case .reasoning(let t):
             // The model always reasons, so this is a first-class item with its
             // own affordance rather than an oddity to hide (PLAN.md 5.2).
-            ReasoningBlock(text: t, tokens: item.tokens, isStreaming: isStreaming)
+            ReasoningBlock(text: t, tokens: item.tokens, isStreaming: isStreaming, startedAt: item.at)
 
         case .tool(let name, let args, let result):
-            ToolCard(name: name, arguments: args, result: result)
+            ToolCard(name: name, arguments: args, result: result, callState: callState)
 
         case .note(let n):
             Label(n, systemImage: "info.circle")
                 .font(.caption).foregroundStyle(.secondary)
 
         case .contextFull(let used, let limit):
-            Label("Context is full (\(used)/\(limit)). This session cannot continue — "
-                  + "a successor session carrying a summary is the way forward.",
+            Label("The context is full (\(used)/\(limit)). The work continues in a fresh context "
+                  + "that starts from the notes.",
                   systemImage: "exclamationmark.octagon")
                 .font(.callout).foregroundStyle(.orange)
 
@@ -953,10 +1150,12 @@ struct PendingCallRow: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text("\(tokens) tokens")
-                .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+            Text("writing")
+                .font(.caption).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // The count changes several times a second, so it is in the tooltip.
+        .help("\(tokens) tokens of the call written so far.")
     }
 }
 
@@ -978,6 +1177,9 @@ struct ToolCard: View {
     let name: String
     let arguments: [String: String]
     let result: String?
+    /// Where a call without a result stands.
+    enum CallState { case running, queued, notRun }
+    var callState: CallState = .notRun
 
     /// The call opened: its arguments and its result.
     @State private var expanded = false
@@ -1024,12 +1226,9 @@ struct ToolCard: View {
                 Unfolded {
                     call
                     if let result, !result.isEmpty {
-                        Text(showAll ? result
-                                     : resultLines.prefix(Self.resultCut).joined(separator: "\n"))
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ChunkedText(text: showAll ? result
+                                              : resultLines.prefix(Self.resultCut).joined(separator: "\n"),
+                                    font: .system(.caption, design: .monospaced))
                         if resultLines.count > Self.resultCut {
                             Button(showAll ? "show less"
                                            : "\(resultLines.count - Self.resultCut) more lines") {
@@ -1046,8 +1245,14 @@ struct ToolCard: View {
     /// Running, or done: the one thing about a call worth seeing from across
     /// the room.
     @ViewBuilder private var marker: some View {
-        if result == nil {
+        if result == nil, callState == .running {
             ProgressView().controlSize(.mini).frame(width: 8)
+        } else if result == nil {
+            // Queued behind the running call, or never run: an open ring.
+            Circle().strokeBorder(Color.secondary.opacity(0.55), lineWidth: 1)
+                .frame(width: 6, height: 6)
+                .frame(width: 8)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
         } else {
             Circle().fill(Color.secondary.opacity(0.55)).frame(width: 6, height: 6)
                 .frame(width: 8)
@@ -1106,7 +1311,13 @@ struct ToolCard: View {
     /// How much came back, for the end of the line. Nothing while the call
     /// runs: the marker says that.
     private var outcome: String? {
-        guard let result else { return nil }
+        guard let result else {
+            switch callState {
+            case .running: return nil
+            case .queued: return "queued"
+            case .notRun: return "not run"
+            }
+        }
         if result.isEmpty { return "no output" }
         let n = resultLines.count - (result.hasSuffix("\n") ? 1 : 0)
         return n == 1 ? "1 line" : "\(n) lines"

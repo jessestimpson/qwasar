@@ -193,6 +193,13 @@ linked to its parent, with the summary as its first item. The user can read the
 handoff and open the ancestor. Nothing is silently lost, because nothing is
 silently anything.
 
+**Since 2026-12-05 the app presents a chain as one conversation.** The
+sessions of a chain are separate records and separate server sessions, as
+above. The sidebar lists the chain once. The transcript shows the earlier
+sessions above the newest session, read-only, with a divider at each boundary.
+The divider states that the model has the notes and not the text above the
+divider, and it opens the notes that were carried across.
+
 Consequences worth building for:
 
 - The successor prefills from cold. At 96K on the target host — more on a larger

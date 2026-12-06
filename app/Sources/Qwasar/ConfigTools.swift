@@ -287,11 +287,11 @@ extension AppState {
             guard let on = bool() else { return "error: running_notes is true or false" }
             runningNotesEnabled = on
             return on ? "ok: running notes are on -- written off the record after each reply, while the user reads"
-                      : "ok: running notes are off; Continue in a New Session will write them when it is used"
+                      : "ok: running notes are off; Continue with a Fresh Context will write them when it is used"
         case "auto_compact":
             if ["off", "false", "0", "none"].contains(value.lowercased()) {
                 autoCompactAt = 0
-                return "ok: auto_compact is off -- Continue in a New Session is offered at 85%, never done on its own"
+                return "ok: auto_compact is off -- Continue with a Fresh Context is offered at 85%, never done on its own"
             }
             guard let pct = Double(value.replacingOccurrences(of: "%", with: "")), (50...98).contains(pct) else {
                 return "error: auto_compact is a percentage from 50 to 98, or off"

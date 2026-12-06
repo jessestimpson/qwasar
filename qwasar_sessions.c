@@ -1806,6 +1806,15 @@ static bool run_step(qw_store *st, qw_sess *s, int32_t *fresh, int32_t n_fresh,
     /* usage.prompt is what this step evaluated: the fresh tokens, and any of
      * the timeline a checkpoint did not cover -- but never a prefix that was
      * read rather than prefilled. */
+    /* What the server did to the reply on its own, for a client that shows
+     * it: the log above is not something a person at the client reads. */
+    if (ok && (g.thinking_capped || g.thinking_looped || g.n_locked)) {
+        str b = { 0 };
+        str_printf(&b, "{\"thinking_capped\": %s, \"thinking_looped\": %s, \"locked_tokens\": %d}",
+                   g.thinking_capped ? "true" : "false", g.thinking_looped ? "true" : "false", g.n_locked);
+        sess_emit(s, "steered", b.p);
+        str_free(&b);
+    }
     if (ok) emit_done(st, s, stop, resumed + n_fresh, &g, prefill_s, decode_s, first_s);
     qw_genres_free(&g);
     end_step(st, s, stop, true);
